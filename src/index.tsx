@@ -7,15 +7,31 @@ import { searchProducts, logSearch } from './search';
 import { readCart, writeCart, cartCount, clampQty, type Cart } from './cart';
 import { stripePost, verifyStripeSignature } from './stripe';
 import { ContentPage, PAGES } from './pages';
+import { PartIcon, DEPT_TINT, Ui } from './icons';
 
 const app = new Hono<{ Bindings: Env }>();
 
-const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string } = {}) =>
+const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string; active?: string } = {}) =>
   c.html(
-    <Layout brand={c.env.BRAND} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description}>
+    <Layout brand={c.env.BRAND} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}>
       {body}
     </Layout>,
   );
+
+/** "Order today, ships by Tue, Dec 2" from a range like "1-3" business days. */
+function shipBy(range: string, from = new Date()) {
+  let days = Number(range.split('-').pop()) || 3;
+  const d = new Date(from);
+  while (days > 0) {
+    d.setUTCDate(d.getUTCDate() + 1);
+    const wd = d.getUTCDay();
+    if (wd !== 0 && wd !== 6) days--;
+  }
+  return d.toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+const PartImage = ({ p, size }: { p: Product; size?: number }) =>
+  p.image_url ? <img src={p.image_url} alt="" loading="lazy" /> : <span class={`part-art ${DEPT_TINT[p.department] ?? ''}`}><PartIcon category={p.category} size={size ?? 72} /></span>;
 
 const specsOf = (p: Product): Record<string, string> => {
   try {
@@ -29,23 +45,25 @@ const stockLabel = (p: Product) =>
   p.stock_status === 'in_stock' ? `In stock · ships in ${p.ship_days} days` : p.stock_status === 'backorder' ? 'Backorder' : 'Out of stock';
 
 const ProductCard = ({ p }: { p: Product }) => (
-  <article class="card product-card">
+  <article class="product-card">
     <a href={`/p/${p.slug}`} class="product-img" aria-hidden="true" tabindex={-1}>
-      {p.image_url ? <img src={p.image_url} alt="" loading="lazy" /> : <span>Photo from supplier feed</span>}
+      <PartImage p={p} />
+      <span class={p.oem ? 'tag tag-oem' : 'tag tag-compat'}>{p.oem ? 'Genuine OEM' : 'Compatible'}</span>
     </a>
     <div class="product-body">
-      <span class={p.oem ? 'tag tag-oem' : 'tag tag-compat'}>{p.oem ? 'Genuine OEM' : 'Compatible'}</span>
+      <p class="product-meta">{p.brand}{p.mpn ? ` · ${p.mpn}` : ''}</p>
       <h3><a href={`/p/${p.slug}`}>{p.name}</a></h3>
-      <p class="muted small">{p.brand} {p.mpn ? `· ${p.mpn}` : ''}</p>
-      {p.replaces ? <p class="muted small">Replaces: {p.replaces}</p> : null}
+      {p.replaces ? <p class="replaces">Replaces {p.replaces}</p> : null}
       <div class="product-foot">
         <div>
           <div class="price">{money(p.price_cents)}</div>
-          <div class={p.stock_status === 'in_stock' ? 'stock ok' : 'stock'}>{stockLabel(p)}</div>
+          <div class={p.stock_status === 'in_stock' ? 'stock ok' : 'stock'}><span class="dot" aria-hidden="true"></span>{p.stock_status === 'in_stock' ? 'In stock' : stockLabel(p)}</div>
         </div>
         <form method="post" action="/cart/add">
           <input type="hidden" name="sku" value={p.sku} />
-          <button class="btn btn-primary" type="submit" disabled={p.stock_status === 'out_of_stock'}>Add to cart</button>
+          <button class="btn btn-primary btn-icon" type="submit" disabled={p.stock_status === 'out_of_stock'} aria-label={`Add ${p.name} to cart`}>
+            <Ui.cart /> <span>Add</span>
+          </button>
         </form>
       </div>
     </div>
@@ -54,7 +72,7 @@ const ProductCard = ({ p }: { p: Product }) => (
 
 const SampleNotice = () => (
   <div class="notice" role="note">
-    Demo catalog: products and prices are samples for testing. They will be replaced by supplier feeds before launch.
+    <strong>Demo catalog.</strong> Products and prices are samples for testing and will be replaced by supplier feeds before launch.
   </div>
 );
 
@@ -63,59 +81,121 @@ app.get('/', async (c) => {
   const { results: featured } = await c.env.DB.prepare(
     "SELECT * FROM products WHERE active = 1 AND department = 'hvac' ORDER BY id LIMIT 4",
   ).all<Product>();
+  const { results: types } = await c.env.DB.prepare(
+    'SELECT department, category, COUNT(*) n FROM products WHERE active = 1 GROUP BY department, category ORDER BY department, n DESC',
+  ).all<{ department: string; category: string; n: number }>();
+  const tabs = [
+    { id: 'part', label: 'Part number', ph: 'e.g. 3203HS, P291-4554RS, WR55X10942' },
+    { id: 'model', label: 'Equipment model', ph: 'e.g. your furnace, AC, dryer or fridge model number' },
+    { id: 'spec', label: 'Specs', ph: 'e.g. 45+5 capacitor, 1/4 hp condenser motor 230v' },
+  ];
+  const popular = ['45+5 capacitor', '1/4 hp condenser motor', 'contactor 30a', 'defrost board', 'dryer element', 'LT1000P filter'];
   return page(
     c,
-    'Parts shipped from Canada',
+    'HVAC, appliance and auto parts shipped from Canada',
     <>
       <section class="hero">
-        <div class="wrap">
-          <p class="eyebrow">Canadian parts supply</p>
-          <h1>Find the right part in seconds.</h1>
-          <p class="lead">Search by part number, your equipment's model number, or the specs printed on the old part.</p>
-          <form class="hero-search" action="/search" method="get" role="search">
-            <label for="q" class="sr-only">Search parts</label>
-            <input id="q" name="q" type="search" required placeholder="e.g. 3203HS, P291-4554RS, 45+5 capacitor, 1/4 hp condenser motor" />
-            <select name="d" aria-label="Department">
-              <option value="">All departments</option>
-              {Object.entries(DEPARTMENTS).map(([k, d]) => <option value={k}>{d.name}</option>)}
-            </select>
-            <button class="btn btn-primary btn-lg" type="submit">Find part</button>
-          </form>
-          <p class="hint">Typos and partial numbers are fine: "P291 4554" finds P291-4554RS.</p>
+        <div class="wrap hero-grid">
+          <div>
+            <p class="eyebrow"><Ui.maple /> Canadian parts supply</p>
+            <h1>The right part, <span class="hl">shipped from Canada.</span></h1>
+            <p class="lead">HVAC, appliance and auto parts. Search the way you know it: part number, model number or the specs on the old part.</p>
+          </div>
+          <div class="search-panel">
+            <div class="search-tabs" role="tablist" aria-label="Search by">
+              {tabs.map((t, i) => (
+                <button type="button" role="tab" aria-selected={i === 0 ? 'true' : 'false'} data-search-tab={t.id} data-placeholder={t.ph}>{t.label}</button>
+              ))}
+            </div>
+            <form class="hero-search" action="/search" method="get" role="search">
+              <input type="hidden" id="mode" name="mode" value="part" />
+              <label for="q" class="sr-only">Search parts</label>
+              <span class="search-icon"><Ui.search /></span>
+              <input id="q" name="q" type="search" required placeholder={tabs[0].ph} autocomplete="off" />
+              <button class="btn btn-primary btn-lg" type="submit">Find part</button>
+            </form>
+            <div class="popular">
+              <span>Popular:</span>
+              {popular.map((p) => <a href={`/search?q=${encodeURIComponent(p)}`}>{p}</a>)}
+            </div>
+          </div>
         </div>
       </section>
-      <section class="promise">
-        <div class="wrap promise-grid">
-          <div><strong>Ships from Canada</strong><span>No duty, brokerage or border surprises.</span></div>
-          <div><strong>Fit guarantee</strong><span>Wrong part? We swap it.</span></div>
-          <div><strong>Free shipping over $99</strong><span>Flat rate below that.</span></div>
-          <div><strong>Real help</strong><span>Can't find it? Send us the part number.</span></div>
+      <section class="trust">
+        <div class="wrap trust-grid">
+          <div class="trust-item"><span class="trust-ic"><Ui.maple /></span><div><strong>Ships from Canada</strong><span>No duty or border fees</span></div></div>
+          <div class="trust-item"><span class="trust-ic"><Ui.truck /></span><div><strong>Free over $99</strong><span>Fast tracked delivery</span></div></div>
+          <div class="trust-item"><span class="trust-ic"><Ui.shield /></span><div><strong>Fit guarantee</strong><span>Wrong part? We swap it</span></div></div>
+          <div class="trust-item"><span class="trust-ic"><Ui.chat /></span><div><strong>Parts experts</strong><span>We'll find it for you</span></div></div>
         </div>
       </section>
+
       <section class="wrap section">
-        <h2>Shop by department</h2>
-        <div class="grid grid-4">
-          {Object.entries(DEPARTMENTS).map(([k, d]) => (
-            <a class="card dept-card" href={`/d/${k}`}>
-              <span class="dept-code" aria-hidden="true">{d.code}</span>
-              <span class="dept-name">{d.name}</span>
-              <span class="muted">{d.blurb}</span>
+        <div class="section-head"><h2>Shop by department</h2></div>
+        <div class="dept-grid">
+          {Object.entries(DEPARTMENTS).map(([k, d]) => {
+            const cats = types.filter((t) => t.department === k).slice(0, 4);
+            return (
+              <div class={`dept-card ${DEPT_TINT[k]}`}>
+                <a class="dept-top" href={`/d/${k}`}>
+                  <span class="dept-art"><PartIcon category={cats[0]?.category ?? ''} size={48} /></span>
+                  <span class="dept-name">{d.name}</span>
+                </a>
+                <ul class="dept-links">
+                  {cats.map((t) => <li><a href={`/d/${k}?cat=${encodeURIComponent(t.category)}`}>{t.category}</a></li>)}
+                </ul>
+                <a class="dept-all" href={`/d/${k}`}>Shop all {d.name} →</a>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <section class="wrap section">
+        <div class="section-head"><h2>Shop by part type</h2><a href="/d/hvac">See all HVAC →</a></div>
+        <div class="type-grid">
+          {types.filter((t) => t.department === 'hvac').slice(0, 12).map((t) => (
+            <a class="type-tile" href={`/d/hvac?cat=${encodeURIComponent(t.category)}`}>
+              <span class="type-art tint-blue"><PartIcon category={t.category} size={40} /></span>
+              <span>{t.category}</span>
             </a>
           ))}
         </div>
       </section>
+
       <section class="wrap section">
-        <h2>Popular HVAC parts</h2>
+        <div class="section-head"><h2>Popular HVAC parts</h2><a href="/d/hvac">View all →</a></div>
         <SampleNotice />
         <div class="grid grid-4">{featured.map((p) => <ProductCard p={p} />)}</div>
       </section>
+
+      <section class="wrap section">
+        <h2 class="center">How it works</h2>
+        <ol class="steps">
+          <li><span class="step-n">1</span><strong>Search your way</strong><span>Part number, model number or specs. Typos are fine.</span></li>
+          <li><span class="step-n">2</span><strong>Check the fit</strong><span>Every part lists specs, what it replaces and what it fits.</span></li>
+          <li><span class="step-n">3</span><strong>Get it fast</strong><span>Ships from Canada with tracking. No surprise fees.</span></li>
+        </ol>
+      </section>
+
       <section class="band">
         <div class="wrap band-inner">
           <div>
-            <h2>Contractor? Open a trade account.</h2>
-            <p>Trade pricing, monthly invoicing and quick reorders.</p>
+            <p class="eyebrow light">For HVAC, appliance &amp; auto techs</p>
+            <h2>Contractor pricing and monthly invoicing.</h2>
+            <p>Trade account, quick reorder lists and same-day local delivery.</p>
           </div>
-          <a class="btn btn-light" href="/pages/trade">Apply for a trade account</a>
+          <a class="btn btn-light btn-lg" href="/pages/trade">Open a trade account</a>
+        </div>
+      </section>
+
+      <section class="wrap section narrow">
+        <h2 class="center">Questions</h2>
+        <div class="faq">
+          <details><summary>Do you charge duty or border fees?</summary><p>No. We ship from Canada, prices are in CAD, and sales tax is shown at checkout.</p></details>
+          <details><summary>How do I know the part fits?</summary><p>Match the part number or the specs printed on your old part. Each product lists what it replaces and fits. Not sure? Send us the model number and we'll confirm.</p></details>
+          <details><summary>What's the difference between OEM and compatible?</summary><p>Genuine OEM is made by the original brand. Compatible parts match the same specs and usually cost less.</p></details>
+          <details><summary>How fast is shipping?</summary><p>Most in-stock parts ship in 1-3 business days. Every product shows its estimated ship date.</p></details>
         </div>
       </section>
     </>,
@@ -134,33 +214,93 @@ app.get('/d/:dept', async (c) => {
   )
     .bind(key)
     .all<{ category: string; n: number }>();
-  const { results: products } = await (cat
-    ? c.env.DB.prepare('SELECT * FROM products WHERE active = 1 AND department = ?1 AND category = ?2 ORDER BY name').bind(key, cat)
-    : c.env.DB.prepare('SELECT * FROM products WHERE active = 1 AND department = ?1 ORDER BY category, name').bind(key)
+  const { results: all } = await (cat
+    ? c.env.DB.prepare('SELECT * FROM products WHERE active = 1 AND department = ?1 AND category = ?2').bind(key, cat)
+    : c.env.DB.prepare('SELECT * FROM products WHERE active = 1 AND department = ?1').bind(key)
   ).all<Product>();
+
+  // Spec filters built from the products shown (e.g. HP, Voltage, uF).
+  const facets: Record<string, Set<string>> = {};
+  for (const p of all) for (const [k, v] of Object.entries(specsOf(p))) (facets[k] ??= new Set()).add(v);
+  const chosen: Record<string, string[]> = {};
+  for (const k of Object.keys(facets)) {
+    const vals = c.req.queries(`f_${k}`) ?? [];
+    if (vals.length) chosen[k] = vals;
+  }
+  const inStockOnly = c.req.query('stock') === '1';
+  let products = all.filter((p) => {
+    const s = specsOf(p);
+    if (inStockOnly && p.stock_status !== 'in_stock') return false;
+    return Object.entries(chosen).every(([k, vals]) => vals.includes(s[k]));
+  });
+  const sort = c.req.query('sort') ?? 'relevance';
+  if (sort === 'price_asc') products = products.sort((a, b) => a.price_cents - b.price_cents);
+  else if (sort === 'price_desc') products = products.sort((a, b) => b.price_cents - a.price_cents);
+  else products = products.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  const facetList = Object.entries(facets).filter(([, v]) => v.size > 1 || cat);
+  const activeChips = Object.entries(chosen).flatMap(([k, vals]) => vals.map((v) => `${k}: ${v}`));
+
   return page(
     c,
-    dept.name,
+    cat ? `${cat} | ${dept.name}` : dept.name,
     <div class="wrap section">
-      <nav class="crumbs" aria-label="Breadcrumb"><a href="/">Home</a> / {dept.name}</nav>
-      <h1>{dept.name}</h1>
-      <p class="muted">{dept.blurb}</p>
+      <nav class="crumbs" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href={`/d/${key}`}>{dept.name}</a>{cat ? <><span>/</span>{cat}</> : null}</nav>
+      <div class="page-head">
+        <div>
+          <h1>{cat || dept.name}</h1>
+          <p class="muted">{dept.blurb}</p>
+        </div>
+      </div>
+      <div class="chip-row" aria-label="Categories">
+        <a href={`/d/${key}`} class={!cat ? 'chip active' : 'chip'}>All</a>
+        {cats.map((x) => (
+          <a href={`/d/${key}?cat=${encodeURIComponent(x.category)}`} class={cat === x.category ? 'chip active' : 'chip'}>
+            {x.category} <span class="chip-n">{x.n}</span>
+          </a>
+        ))}
+      </div>
       <div class="layout-side">
-        <aside class="side" aria-label="Categories">
-          <h2 class="side-title">Categories</h2>
-          <a href={`/d/${key}`} class={!cat ? 'active' : ''}>All</a>
-          {cats.map((x) => (
-            <a href={`/d/${key}?cat=${encodeURIComponent(x.category)}`} class={cat === x.category ? 'active' : ''}>
-              {x.category} <span class="muted">({x.n})</span>
-            </a>
+        <form class="filters" method="get" action={`/d/${key}`} aria-label="Filters">
+          {cat ? <input type="hidden" name="cat" value={cat} /> : null}
+          <input type="hidden" name="sort" value={sort} />
+          <div class="filters-head"><h2>Filters</h2><a href={cat ? `/d/${key}?cat=${encodeURIComponent(cat)}` : `/d/${key}`}>Clear</a></div>
+          <label class="check"><input type="checkbox" name="stock" value="1" checked={inStockOnly} /> In stock only</label>
+          {facetList.map(([k, vals]) => (
+            <fieldset class="facet">
+              <legend>{k}</legend>
+              {[...vals].sort().map((v) => (
+                <label class="check"><input type="checkbox" name={`f_${k}`} value={v} checked={chosen[k]?.includes(v) ?? false} /> {v}</label>
+              ))}
+            </fieldset>
           ))}
-        </aside>
+          <button class="btn btn-dark" type="submit">Apply filters</button>
+        </form>
         <div class="side-main">
+          <div class="results-bar">
+            <span><strong>{products.length}</strong> part{products.length === 1 ? '' : 's'}{activeChips.length ? ` · ${activeChips.join(', ')}` : ''}</span>
+            <form method="get" action={`/d/${key}`} class="sort-form">
+              {cat ? <input type="hidden" name="cat" value={cat} /> : null}
+              {Object.entries(chosen).flatMap(([k, vals]) => vals.map((v) => <input type="hidden" name={`f_${k}`} value={v} />))}
+              {inStockOnly ? <input type="hidden" name="stock" value="1" /> : null}
+              <label for="sort">Sort</label>
+              <select id="sort" name="sort" onchange="this.form.submit()">
+                <option value="relevance" selected={sort === 'relevance'}>Best match</option>
+                <option value="price_asc" selected={sort === 'price_asc'}>Price: low to high</option>
+                <option value="price_desc" selected={sort === 'price_desc'}>Price: high to low</option>
+              </select>
+              <noscript><button class="btn" type="submit">Sort</button></noscript>
+            </form>
+          </div>
           <SampleNotice />
-          <div class="grid grid-3">{products.map((p) => <ProductCard p={p} />)}</div>
+          {products.length ? (
+            <div class="grid grid-3">{products.map((p) => <ProductCard p={p} />)}</div>
+          ) : (
+            <div class="empty-box"><h2>No parts match those filters.</h2><p>Clear a filter, or <a href="/request">ask us to find it</a>.</p></div>
+          )}
         </div>
       </div>
     </div>,
+    { active: key },
   );
 });
 
@@ -199,44 +339,81 @@ app.get('/p/:slug', async (c) => {
   if (!p) return c.notFound();
   const specs = specsOf(p);
   const dept = DEPARTMENTS[p.department];
+  // Suggestions: parts from other categories in the same department (e.g. a capacitor with a motor).
+  const { results: related } = await c.env.DB.prepare(
+    'SELECT * FROM products WHERE active = 1 AND department = ?1 AND category != ?2 ORDER BY (price_cents < 6000) DESC, id LIMIT 4',
+  )
+    .bind(p.department, p.category)
+    .all<Product>();
+  const inStock = p.stock_status === 'in_stock';
   return page(
     c,
     p.name,
     <div class="wrap section">
       <nav class="crumbs" aria-label="Breadcrumb">
-        <a href="/">Home</a> / <a href={`/d/${p.department}`}>{dept?.name}</a> / {p.category}
+        <a href="/">Home</a><span>/</span><a href={`/d/${p.department}`}>{dept?.name}</a><span>/</span><a href={`/d/${p.department}?cat=${encodeURIComponent(p.category)}`}>{p.category}</a>
       </nav>
       {p.is_sample ? <SampleNotice /> : null}
       <div class="product-page">
-        <div class="product-hero-img">{p.image_url ? <img src={p.image_url} alt={p.name} /> : <span>Photo from supplier feed</span>}</div>
-        <div>
+        <div class="gallery">
+          <div class="gallery-main"><PartImage p={p} size={160} /></div>
+          <p class="small muted center">Photo from supplier feed coming soon</p>
+        </div>
+        <div class="buybox">
           <span class={p.oem ? 'tag tag-oem' : 'tag tag-compat'}>{p.oem ? 'Genuine OEM' : 'Compatible replacement'}</span>
           <h1 class="product-title">{p.name}</h1>
-          <p class="muted">{p.brand} {p.mpn ? `· Part # ${p.mpn}` : ''} · SKU {p.sku}</p>
+          <p class="product-ids">{p.brand}{p.mpn ? <> · Part # <strong>{p.mpn}</strong></> : null} · SKU {p.sku}</p>
           <div class="price price-lg">{money(p.price_cents)}</div>
-          <p class={p.stock_status === 'in_stock' ? 'stock ok' : 'stock'}>{stockLabel(p)}</p>
+          <div class="ship-box">
+            <p class={inStock ? 'stock ok' : 'stock'}><span class="dot" aria-hidden="true"></span>{inStock ? 'In stock' : stockLabel(p)}</p>
+            {inStock ? <p>Order today, ships by <strong>{shipBy(p.ship_days)}</strong></p> : null}
+            <p class="small muted">{p.price_cents >= Number(c.env.FREE_SHIPPING_MIN_CENTS) ? 'This part ships free.' : 'Free shipping on orders over $99.'}</p>
+          </div>
           <form method="post" action="/cart/add" class="buy-row">
             <input type="hidden" name="sku" value={p.sku} />
-            <label for="qty" class="sr-only">Quantity</label>
-            <input id="qty" name="qty" type="number" min="1" max="20" value="1" class="qty" />
-            <button class="btn btn-primary btn-lg" type="submit" disabled={p.stock_status === 'out_of_stock'}>Add to cart</button>
+            <div class="stepper">
+              <button type="button" data-step="-1" data-target="qty" aria-label="Decrease quantity">−</button>
+              <label for="qty" class="sr-only">Quantity</label>
+              <input id="qty" name="qty" type="number" min="1" max="20" value="1" />
+              <button type="button" data-step="1" data-target="qty" aria-label="Increase quantity">+</button>
+            </div>
+            <button class="btn btn-primary btn-lg grow" type="submit" disabled={p.stock_status === 'out_of_stock'}><Ui.cart /> Add to cart</button>
           </form>
-          <p class="small muted">Free shipping on orders over $99 · Ships from Canada · Fit guarantee</p>
-          <h2 class="h3">Specs</h2>
-          <table class="specs">
-            <tbody>
-              {Object.entries(specs).map(([k, v]) => (
-                <tr><th scope="row">{k}</th><td>{v}</td></tr>
-              ))}
-            </tbody>
-          </table>
-          {p.replaces ? (<><h2 class="h3">Replaces</h2><p>{p.replaces}</p></>) : null}
-          {p.fits ? (<><h2 class="h3">Fits</h2><p>{p.fits}</p></>) : null}
-          {p.description ? (<><h2 class="h3">Details</h2><p>{p.description}</p></>) : null}
+          <ul class="perks">
+            <li><Ui.maple /> Ships from Canada, no border fees</li>
+            <li><Ui.shield /> Fit guarantee: wrong part, we swap it</li>
+            <li><Ui.chat /> <a href={`/request?part=${encodeURIComponent(p.mpn ?? p.name)}`}>Not sure it fits? Ask us</a></li>
+          </ul>
         </div>
       </div>
+
+      <div class="detail-grid">
+        <section class="panel">
+          <h2>Specifications</h2>
+          <table class="specs">
+            <tbody>
+              {p.brand ? <tr><th scope="row">Brand</th><td>{p.brand}</td></tr> : null}
+              {p.mpn ? <tr><th scope="row">Part number</th><td>{p.mpn}</td></tr> : null}
+              {Object.entries(specs).map(([k, v]) => <tr><th scope="row">{k}</th><td>{v}</td></tr>)}
+            </tbody>
+          </table>
+        </section>
+        <section class="panel">
+          <h2>Compatibility</h2>
+          {p.replaces ? <><h3>Replaces</h3><p>{p.replaces}</p></> : null}
+          {p.fits ? <><h3>Fits</h3><p>{p.fits}</p></> : null}
+          <p class="small muted">Always compare the specs printed on your old part before ordering.</p>
+        </section>
+      </div>
+
+      {related.length ? (
+        <section class="section-tight">
+          <div class="section-head"><h2>Often bought together</h2></div>
+          <div class="grid grid-4">{related.map((r) => <ProductCard p={r} />)}</div>
+        </section>
+      ) : null}
     </div>,
-    { description: `${p.name}${p.mpn ? ` (${p.mpn})` : ''}. ${p.replaces ? `Replaces ${p.replaces}. ` : ''}Ships from Canada.` },
+    { description: `${p.name}${p.mpn ? ` (${p.mpn})` : ''}. ${p.replaces ? `Replaces ${p.replaces}. ` : ''}Ships from Canada.`, active: p.department },
   );
 });
 
@@ -312,7 +489,10 @@ app.get('/cart', async (c) => {
           <div class="card totals">
             <div><span>Subtotal</span><span>{money(subtotal)}</span></div>
             <div><span>Shipping</span><span>{shipping === 0 ? 'Free' : money(shipping)}</span></div>
-            {toFree > 0 ? <p class="small muted">Add {money(toFree)} more for free shipping.</p> : null}
+            <div class="ship-progress" aria-label="Free shipping progress">
+              <div class="bar"><span style={`width:${Math.min(100, Math.round((subtotal / Number(c.env.FREE_SHIPPING_MIN_CENTS)) * 100))}%`}></span></div>
+              <p class="small">{toFree > 0 ? <>Add <strong>{money(toFree)}</strong> more for <strong>free shipping</strong>.</> : <>You've got <strong>free shipping</strong>.</>}</p>
+            </div>
             <p class="small muted">GST/HST/PST is calculated at checkout from your shipping address.</p>
             <form method="post" action="/checkout" class="checkout-form">
               <fieldset>
