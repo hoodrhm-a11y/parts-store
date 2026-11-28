@@ -10,8 +10,8 @@ function formEncode(obj: Record<string, unknown>, prefix = '', out: string[] = [
   return out;
 }
 
-export async function stripePost<T>(secretKey: string, path: string, body: Record<string, unknown>): Promise<T> {
-  const res = await fetch(`https://api.stripe.com/v1/${path}`, {
+export async function stripePost<T>(secretKey: string, path: string, body: Record<string, unknown>, base = 'https://api.stripe.com'): Promise<T> {
+  const res = await fetch(`${base}/v1/${path}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${secretKey}`,

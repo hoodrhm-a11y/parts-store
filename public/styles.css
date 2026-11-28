@@ -461,3 +461,19 @@ body { --eq-fill: var(--accent-soft); }
 code { background: var(--bg); padding: 2px 6px; border-radius: 6px; font-size: 13px; }
 
 .oem-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+/* Accounts + trade */
+.account-link svg { color: var(--accent); }
+.trade-note { font-size: 12px; font-weight: 700; color: #136a33; margin: 2px 0 0; }
+.trade-lock { background: var(--ink); color: #fff; border-color: var(--ink); font-size: 14px; }
+.trade-lock:hover { color: #fff; background: #2a3442; }
+.trade-only-box { background: var(--bg); border-left: 4px solid var(--ink); padding: 10px 12px; border-radius: 8px; font-size: 14px; }
+.flash.pending { background: #fff1d6; color: #7a4b00; }
+.narrow-card { max-width: 520px; margin: 0 auto; }
+.tr-pending { background: #fff1d6; color: #7a4b00; }
+.tr-approved { background: #e7f6ee; color: #136a33; }
+.tr-rejected { background: #fde8eb; color: #9b1c2e; }
+.inline-reject { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.inline-reject input { min-height: 40px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+.finder-card input[type=email], .finder-card input[type=tel] { min-height: 48px; padding: 0 12px; border: 2px solid var(--line); border-radius: 12px; font: inherit; }
+.finder-card input[type=email]:focus { border-color: var(--accent); outline: none; }

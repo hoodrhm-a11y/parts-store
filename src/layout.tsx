@@ -5,7 +5,7 @@ import { jsonLd } from './seo';
 
 export type SeoOpts = { canonical?: string; noindex?: boolean; ogImage?: string; ogType?: string; schema?: unknown[] };
 
-export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string } & SeoOpts) => (
+export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string } & SeoOpts & { customer?: { email: string; trade_status: string } | null }) => (
   <html lang="en">
     <head>
       <meta charset="utf-8" />
@@ -61,6 +61,10 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
             <button type="submit">Search</button>
           </form>
           <div class="header-actions">
+            <a href="/account" class="help-link account-link">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg>
+              <span class="hide-sm"><small>{props.customer ? (props.customer.trade_status === 'approved' ? 'Trade account' : 'Signed in') : 'Contractor?'}</small>{props.customer ? 'My account' : 'Sign in'}</span>
+            </a>
             <a href="/request" class="help-link hide-md">
               <Ui.chat />
               <span><small>Need help?</small>Find my part</span>

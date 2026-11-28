@@ -91,3 +91,16 @@ no results. Preview it and "Send it to me now" at `/admin/summary`. Needs `OWNER
 - Demo/sample products, search results, filtered/sorted views and form results are `noindex`.
 - `/feeds/google-shopping.xml`: Google Merchant Center feed (real, active products **with a photo**).
   Add it in Merchant Center → Products → Feeds as a scheduled fetch.
+
+## Accounts and trade pricing
+- **Sign in** at `/account` with an email link (no password). Links work once and expire in 20 minutes;
+  max 5 per email per hour. Sessions last 30 days (HttpOnly cookie, only a hash is stored).
+  Needs email sending set up (Resend), otherwise sign-in shows "not set up yet".
+- Customers see their orders with tracking links.
+- **Trade application**: company, CRA business number, licence, phone, trade, province.
+  You get an email; approve or reject (with a reason) at `/admin/trade`. The customer is emailed.
+- **Approved trade accounts** see `trade_price` instead of `price` everywhere and are charged it at
+  checkout (prices are always recalculated on the server). Trade orders are marked in the admin.
+- **Trade-only parts** (`trade_only = yes`, e.g. refrigerant, gas valves) can only be bought by approved
+  trade accounts and are left out of the Google Shopping feed.
+- CSV columns: `trade_price` (must be below price and not below cost), `trade_only` (yes/no).

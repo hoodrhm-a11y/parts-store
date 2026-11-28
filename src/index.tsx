@@ -14,17 +14,25 @@ import { EQUIPMENT, EquipmentArt } from './equipment';
 import { COLUMNS, COLUMN_HELP, MAX_ROWS, exportRows, reindexAll, upsertProducts, validateRows } from './catalog';
 import { parseCsv, toCsv } from './csv';
 import { buildSummary, sendDailySummary, summaryEmail } from './summary';
+import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, signOut, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
 import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
-const app = new Hono<{ Bindings: Env }>();
+type AppEnv = { Bindings: Env; Variables: { customer: Customer | null } };
+const app = new Hono<AppEnv>();
+
+// Who is signed in (if anyone). One small lookup, only when a session cookie is present.
+app.use('*', async (c, next) => {
+  c.set('customer', await loadCustomer(c));
+  await next();
+});
 
 const PRIVATE_PATHS = /^\/(admin|cart|checkout|search|request|order|find\/photo)(\/|$)/;
 
-const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string; active?: string } & SeoOpts = {}) => {
+const page = (c: Context<AppEnv>, title: string, body: any, opts: { q?: string; description?: string; active?: string } & SeoOpts = {}) => {
   // Never index private pages, form results (POST) or filtered views.
   const noindex = opts.noindex || c.req.method !== 'GET' || PRIVATE_PATHS.test(new URL(c.req.url).pathname);
   return c.html(
-    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}
+    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active} customer={c.get('customer')}
       canonical={noindex ? undefined : opts.canonical} noindex={noindex} ogImage={opts.ogImage} ogType={opts.ogType} schema={noindex ? [] : opts.schema}>
       {body}
     </Layout>,
@@ -57,7 +65,7 @@ const specsOf = (p: Product): Record<string, string> => {
 const stockLabel = (p: Product) =>
   p.stock_status === 'in_stock' ? `In stock · ships in ${p.ship_days} days` : p.stock_status === 'backorder' ? 'Backorder' : 'Out of stock';
 
-const ProductCard = ({ p }: { p: Product }) => (
+const ProductCard = ({ p, trade }: { p: Product; trade?: boolean }) => (
   <article class="product-card">
     <a href={`/p/${p.slug}`} class="product-img" aria-hidden="true" tabindex={-1}>
       <PartImage p={p} />
@@ -69,15 +77,20 @@ const ProductCard = ({ p }: { p: Product }) => (
       {p.replaces ? <p class="replaces">Replaces {p.replaces}</p> : null}
       <div class="product-foot">
         <div>
-          <div class="price">{money(p.price_cents)}</div>
+          <div class="price">{money(unitPrice(p, !!trade))}</div>
+          {trade && unitPrice(p, true) < p.price_cents ? <div class="trade-note">Trade price · retail {money(p.price_cents)}</div> : null}
           <div class={p.stock_status === 'in_stock' ? 'stock ok' : 'stock'}><span class="dot" aria-hidden="true"></span>{p.stock_status === 'in_stock' ? 'In stock' : stockLabel(p)}</div>
         </div>
-        <form method="post" action="/cart/add">
-          <input type="hidden" name="sku" value={p.sku} />
-          <button class="btn btn-primary btn-icon" type="submit" disabled={p.stock_status === 'out_of_stock'} aria-label={`Add ${p.name} to cart`}>
-            <Ui.cart /> <span>Add</span>
-          </button>
-        </form>
+        {p.trade_only && !trade ? (
+          <a class="btn btn-icon trade-lock" href="/pages/trade" title="Sold to approved trade accounts only">Trade only</a>
+        ) : (
+          <form method="post" action="/cart/add">
+            <input type="hidden" name="sku" value={p.sku} />
+            <button class="btn btn-primary btn-icon" type="submit" disabled={p.stock_status === 'out_of_stock'} aria-label={`Add ${p.name} to cart`}>
+              <Ui.cart /> <span>Add</span>
+            </button>
+          </form>
+        )}
       </div>
     </div>
   </article>
@@ -195,8 +208,8 @@ app.get('/', async (c) => {
 
       <section class="wrap section">
         <div class="section-head"><h2>Popular HVAC parts</h2><a href="/d/hvac">View all →</a></div>
-        <SampleNotice />
-        <div class="grid grid-4">{featured.map((p) => <ProductCard p={p} />)}</div>
+        {featured.some((x) => x.is_sample) ? <SampleNotice /> : null}
+        <div class="grid grid-4">{featured.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div>
       </section>
 
       <section class="wrap section">
@@ -212,10 +225,10 @@ app.get('/', async (c) => {
         <div class="wrap band-inner">
           <div>
             <p class="eyebrow light">For HVAC, appliance &amp; auto techs</p>
-            <h2>Contractor pricing and monthly invoicing.</h2>
-            <p>Trade account, quick reorder lists and same-day local delivery.</p>
+            <h2>Trade pricing for contractors.</h2>
+            <p>Apply online in 2 minutes. Approved techs see trade prices and trade-only parts.</p>
           </div>
-          <a class="btn btn-light btn-lg" href="/pages/trade">Open a trade account</a>
+          <a class="btn btn-light btn-lg" href="/account">Apply for a trade account</a>
         </div>
       </section>
 
@@ -321,9 +334,9 @@ app.get('/d/:dept', async (c) => {
               <noscript><button class="btn" type="submit">Sort</button></noscript>
             </form>
           </div>
-          <SampleNotice />
+          {products.some((x) => x.is_sample) ? <SampleNotice /> : null}
           {products.length ? (
-            <div class="grid grid-3">{products.map((p) => <ProductCard p={p} />)}</div>
+            <div class="grid grid-3">{products.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div>
           ) : (
             <div class="empty-box"><h2>No parts match those filters.</h2><p>Clear a filter, or <a href="/request">ask us to find it</a>.</p></div>
           )}
@@ -367,8 +380,8 @@ app.get('/e/:slug', async (c) => {
         </div>
       </div>
       <div class="chip-row">{e.categories.map((cat) => <a class="chip" href={`/d/${e.dept}?cat=${encodeURIComponent(cat)}`}>{cat}</a>)}</div>
-      <SampleNotice />
-      <div class="grid grid-4">{results.map((p) => <ProductCard p={p} />)}</div>
+      {results.some((x) => x.is_sample) ? <SampleNotice /> : null}
+      <div class="grid grid-4">{results.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div>
       <div class="empty-box" style="margin-top:28px"><h2>Something else is wrong with your {e.name.toLowerCase()}?</h2><p>Describe the problem and our AI suggests the likely parts.</p><a class="btn btn-primary" href="/find">Open the AI part finder</a></div>
     </div>,
     {
@@ -397,7 +410,7 @@ app.get('/replacement/:oem', async (c) => {
         <h1>{lead}{oem} replacement</h1>
         <p class="muted">{results.length} part{results.length === 1 ? '' : 's'} that replace{results.length === 1 ? 's' : ''} {oem}. Shipped from Canada, no border fees. Always compare the specs on your old part.</p>
       </div>
-      <div class="grid grid-4" style="margin-top:20px">{results.map((p) => <ProductCard p={p} />)}</div>
+      <div class="grid grid-4" style="margin-top:20px">{results.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div>
       <div class="empty-box" style="margin-top:28px"><h2>Not sure it's the right one?</h2><p>Send us your equipment's model number and we'll confirm the fit.</p><a class="btn btn-primary" href={`/request?part=${encodeURIComponent(oem)}`}>Ask a parts expert</a></div>
     </div>,
     {
@@ -452,8 +465,8 @@ app.get('/search', async (c) => {
       <h1>{q ? `${results.length} result${results.length === 1 ? '' : 's'} for "${q}"` : 'Search parts'}</h1>
       {results.length ? (
         <>
-          <SampleNotice />
-          <div class="grid grid-3">{results.map((p) => <ProductCard p={p} />)}</div>
+          {results.some((x) => x.is_sample) ? <SampleNotice /> : null}
+          <div class="grid grid-3">{results.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div>
         </>
       ) : q ? (
         <div class="card empty">
@@ -499,7 +512,9 @@ app.get('/p/:slug', async (c) => {
           <span class={p.oem ? 'tag tag-oem' : 'tag tag-compat'}>{p.oem ? 'Genuine OEM' : 'Compatible replacement'}</span>
           <h1 class="product-title">{p.name}</h1>
           <p class="product-ids">{p.brand}{p.mpn ? <> · Part # <strong>{p.mpn}</strong></> : null} · SKU {p.sku}</p>
-          <div class="price price-lg">{money(p.price_cents)}</div>
+          <div class="price price-lg">{money(unitPrice(p, isTrade(c)))}</div>
+          {isTrade(c) && unitPrice(p, true) < p.price_cents ? <p class="trade-note">Your trade price · retail {money(p.price_cents)}</p> : null}
+          {p.trade_only ? <p class="trade-only-box"><strong>Trade only.</strong> Sold to approved trade accounts (licensed technicians). {isTrade(c) ? '' : <a href="/account">Sign in or apply</a>}</p> : null}
           <div class="ship-box">
             <p class={inStock ? 'stock ok' : 'stock'}><span class="dot" aria-hidden="true"></span>{inStock ? 'In stock' : stockLabel(p)}</p>
             {inStock ? <p>Order today, ships by <strong>{shipBy(p.ship_days)}</strong></p> : null}
@@ -513,7 +528,7 @@ app.get('/p/:slug', async (c) => {
               <input id="qty" name="qty" type="number" min="1" max="20" value="1" />
               <button type="button" data-step="1" data-target="qty" aria-label="Increase quantity">+</button>
             </div>
-            <button class="btn btn-primary btn-lg grow" type="submit" disabled={p.stock_status === 'out_of_stock'}><Ui.cart /> Add to cart</button>
+            <button class="btn btn-primary btn-lg grow" type="submit" disabled={p.stock_status === 'out_of_stock' || (!!p.trade_only && !isTrade(c))}><Ui.cart /> Add to cart</button>
           </form>
           <ul class="perks">
             <li><Ui.maple /> Ships from Canada, no border fees</li>
@@ -546,7 +561,7 @@ app.get('/p/:slug', async (c) => {
       {related.length ? (
         <section class="section-tight">
           <div class="section-head"><h2>Often bought together</h2></div>
-          <div class="grid grid-4">{related.map((r) => <ProductCard p={r} />)}</div>
+          <div class="grid grid-4">{related.map((r) => <ProductCard p={r} trade={isTrade(c)} />)}</div>
         </section>
       ) : null}
     </div>,
@@ -566,12 +581,17 @@ app.get('/p/:slug', async (c) => {
 });
 
 // ---------- Cart ----------
-async function cartLines(db: D1Database, cart: Cart) {
+async function cartLines(db: D1Database, cart: Cart, trade: boolean) {
   const skus = Object.keys(cart);
   if (!skus.length) return [];
   const placeholders = skus.map((_, i) => `?${i + 1}`).join(',');
   const { results } = await db.prepare(`SELECT * FROM products WHERE active = 1 AND sku IN (${placeholders})`).bind(...skus).all<Product>();
-  return results.map((p) => ({ p, qty: cart[p.sku], line: p.price_cents * cart[p.sku] }));
+  return results
+    .filter((p) => trade || !p.trade_only) // trade-only parts can never be bought without an approved trade account
+    .map((p) => {
+      const unit = unitPrice(p, trade);
+      return { p, qty: cart[p.sku], unit, line: unit * cart[p.sku] };
+    });
 }
 
 const shippingFor = (env: Env, subtotal: number) =>
@@ -581,7 +601,7 @@ app.post('/cart/add', async (c) => {
   const form = await c.req.parseBody();
   const sku = String(form.sku ?? '');
   const qty = clampQty(form.qty ?? 1) || 1;
-  const exists = await c.env.DB.prepare("SELECT 1 FROM products WHERE sku = ?1 AND active = 1 AND stock_status != 'out_of_stock'").bind(sku).first();
+  const exists = await c.env.DB.prepare("SELECT 1 FROM products WHERE sku = ?1 AND active = 1 AND stock_status != 'out_of_stock' AND (trade_only = 0 OR ?2 = 1)").bind(sku, isTrade(c) ? 1 : 0).first();
   if (exists) {
     const cart = readCart(c);
     cart[sku] = Math.min(20, (cart[sku] ?? 0) + qty);
@@ -604,7 +624,7 @@ app.post('/cart/update', async (c) => {
 });
 
 app.get('/cart', async (c) => {
-  const lines = await cartLines(c.env.DB, readCart(c));
+  const lines = await cartLines(c.env.DB, readCart(c), isTrade(c));
   const subtotal = lines.reduce((a, l) => a + l.line, 0);
   const shipping = lines.length ? shippingFor(c.env, subtotal) : 0;
   const toFree = Number(c.env.FREE_SHIPPING_MIN_CENTS) - subtotal;
@@ -622,7 +642,7 @@ app.get('/cart', async (c) => {
               <div class="cart-line">
                 <div class="cart-name">
                   <a href={`/p/${l.p.slug}`}>{l.p.name}</a>
-                  <span class="muted small">{l.p.sku} · {money(l.p.price_cents)} each</span>
+                  <span class="muted small">{l.p.sku} · {money(l.unit)} each{l.unit < l.p.price_cents ? ' (trade price)' : ''}</span>
                 </div>
                 <form method="post" action="/cart/update" class="cart-qty">
                   <input type="hidden" name="sku" value={l.p.sku} />
@@ -662,23 +682,25 @@ app.get('/cart', async (c) => {
 app.post('/checkout', async (c) => {
   if (!c.env.STRIPE_SECRET_KEY) return c.text('Checkout is not configured yet (missing STRIPE_SECRET_KEY).', 503);
   const form = await c.req.parseBody();
-  const lines = await cartLines(c.env.DB, readCart(c));
+  const lines = await cartLines(c.env.DB, readCart(c), isTrade(c));
   if (!lines.length) return c.redirect('/cart', 303);
   const subtotal = lines.reduce((a, l) => a + l.line, 0);
   const shipping = shippingFor(c.env, subtotal);
-  const customerType = form.customer_type === 'contractor' ? 'contractor' : 'diy';
+  const cust = c.get('customer');
+  const trade = isTrade(c);
+  const customerType = trade || form.customer_type === 'contractor' ? 'contractor' : 'diy';
   const marketingOk = form.marketing_ok === '1' ? 1 : 0;
 
   const order = await c.env.DB.prepare(
-    'INSERT INTO orders (subtotal_cents, shipping_cents, customer_type, marketing_ok) VALUES (?1, ?2, ?3, ?4) RETURNING id',
+    'INSERT INTO orders (subtotal_cents, shipping_cents, customer_type, marketing_ok, customer_id, is_trade) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id',
   )
-    .bind(subtotal, shipping, customerType, marketingOk)
+    .bind(subtotal, shipping, customerType, marketingOk, cust?.id ?? null, trade ? 1 : 0)
     .first<{ id: number }>();
   if (!order) return c.text('Could not create order', 500);
   await c.env.DB.batch(
     lines.map((l) =>
       c.env.DB.prepare('INSERT INTO order_items (order_id, product_id, sku, name, qty, price_cents, supplier, cost_cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)').bind(
-        order.id, l.p.id, l.p.sku, l.p.name, l.qty, l.p.price_cents, l.p.supplier, (l.p as any).cost_cents ?? null,
+        order.id, l.p.id, l.p.sku, l.p.name, l.qty, l.unit, l.p.supplier, l.p.cost_cents ?? null,
       ),
     ),
   );
@@ -687,12 +709,13 @@ app.post('/checkout', async (c) => {
   lines.forEach((l, i) => {
     lineItems[i] = {
       quantity: l.qty,
-      price_data: { currency: 'cad', unit_amount: l.p.price_cents, tax_behavior: 'exclusive', product_data: { name: l.p.name, metadata: { sku: l.p.sku } } },
+      price_data: { currency: 'cad', unit_amount: l.unit, tax_behavior: 'exclusive', product_data: { name: l.p.name, metadata: { sku: l.p.sku } } },
     };
   });
   const tax = c.env.STRIPE_AUTOMATIC_TAX === 'true';
   const session = await stripePost<{ id: string; url: string }>(c.env.STRIPE_SECRET_KEY, 'checkout/sessions', {
     mode: 'payment',
+    customer_email: c.get('customer')?.email,
     line_items: lineItems,
     success_url: `${c.env.SITE_URL}/order/success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${c.env.SITE_URL}/cart`,
@@ -712,7 +735,7 @@ app.post('/checkout', async (c) => {
       },
     },
     automatic_tax: tax ? { enabled: 'true' } : undefined,
-  });
+  }, c.env.STRIPE_API_BASE || undefined);
   await c.env.DB.prepare('UPDATE orders SET stripe_session_id = ?1 WHERE id = ?2').bind(session.id, order.id).run();
   return c.redirect(session.url, 303);
 });
@@ -786,14 +809,14 @@ app.post('/webhooks/stripe', async (c) => {
 // ---------- AI part finder + photo label reader ----------
 const AI_LIMIT_PER_HOUR = 12;
 
-async function clientHash(c: Context<{ Bindings: Env }>) {
+async function clientHash(c: Context<AppEnv>) {
   const ip = c.req.header('cf-connecting-ip') ?? 'local';
   const day = new Date().toISOString().slice(0, 10);
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${ip}|${day}`));
   return [...new Uint8Array(buf)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function overAiLimit(c: Context<{ Bindings: Env }>, hash: string) {
+async function overAiLimit(c: Context<AppEnv>, hash: string) {
   const row = await c.env.DB.prepare("SELECT COUNT(*) n FROM ai_log WHERE client_hash = ?1 AND created_at > datetime('now','-1 hour')").bind(hash).first<{ n: number }>();
   return (row?.n ?? 0) >= AI_LIMIT_PER_HOUR;
 }
@@ -879,7 +902,7 @@ app.post('/find', async (c) => {
       {groups.map((g, i) => (
         <section class="dx-group">
           <div class="dx-head"><span class="step-n">{i + 1}</span><div><h2>{g.category}</h2><p class="muted">{g.why}</p></div></div>
-          {g.products.length ? <div class="grid grid-3">{g.products.map((p) => <ProductCard p={p} />)}</div> : <p class="muted">We don't list this part yet. <a href={`/request?part=${encodeURIComponent(g.category + ' ' + model)}`}>Ask us to find it</a>.</p>}
+          {g.products.length ? <div class="grid grid-3">{g.products.map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div> : <p class="muted">We don't list this part yet. <a href={`/request?part=${encodeURIComponent(g.category + ' ' + model)}`}>Ask us to find it</a>.</p>}
         </section>
       ))}
       <div class="empty-box">
@@ -938,7 +961,7 @@ app.post('/find/photo', async (c) => {
         )}
       </div>
       {results.length ? (
-        <section class="dx-group"><h2>Matching parts</h2><div class="grid grid-3">{results.slice(0, 6).map((p) => <ProductCard p={p} />)}</div></section>
+        <section class="dx-group"><h2>Matching parts</h2><div class="grid grid-3">{results.slice(0, 6).map((p) => <ProductCard p={p} trade={isTrade(c)} />)}</div></section>
       ) : (
         <div class="empty-box">
           <h2>No exact match in our catalog yet</h2>
@@ -948,6 +971,154 @@ app.post('/find/photo', async (c) => {
       )}
     </div>,
   );
+});
+
+// ---------- Customer accounts + trade applications ----------
+const PROVINCES = ['AB', 'BC', 'MB', 'NB', 'NL', 'NS', 'NT', 'NU', 'ON', 'PE', 'QC', 'SK', 'YT'];
+const TRADE_TYPES: Record<string, string> = { hvac: 'HVAC / refrigeration', appliance: 'Appliance repair', auto: 'Auto repair', other: 'Other trade' };
+
+// Account forms only accept posts made from this site.
+app.use('/account/*', async (c, next) => {
+  if (c.req.method === 'POST') {
+    const origin = c.req.header('origin') ?? c.req.header('referer') ?? '';
+    let same = false;
+    try {
+      same = new URL(origin).host === new URL(c.req.url).host;
+    } catch {}
+    if (!same) return c.text('Blocked: form must be sent from this site.', 403);
+  }
+  await next();
+});
+
+const SignInForm = (props: { note?: string }) => (
+  <form method="post" action="/account/login" class="finder-card narrow-card">
+    <div class="finder-head"><span class="finder-ic"><Ui.chat /></span><div><h2>Sign in</h2><p class="muted">No password. We email you a one-time sign-in link.</p></div></div>
+    {props.note ? <p class="flash ok" role="status">{props.note}</p> : null}
+    <label for="login-email">Email</label>
+    <input id="login-email" name="email" type="email" required maxlength={200} autocomplete="email" />
+    <button class="btn btn-primary btn-lg" type="submit">Email me a sign-in link</button>
+    <p class="small muted">Contractors: sign in, then apply for a trade account to unlock trade pricing.</p>
+  </form>
+);
+
+app.get('/account', async (c) => {
+  const cust = c.get('customer');
+  if (!cust) {
+    return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : undefined} /></div>);
+  }
+  const { results: orders } = await c.env.DB.prepare(
+    "SELECT id, status, total_cents, subtotal_cents, shipping_cents, created_at, tracking, carrier FROM orders WHERE (customer_id = ?1 OR email = ?2) AND status != 'pending' ORDER BY id DESC LIMIT 50",
+  ).bind(cust.id, cust.email).all<any>();
+  const msg = c.req.query('msg');
+  const statusBox: Record<string, any> = {
+    approved: <p class="flash ok"><strong>Trade account approved.</strong> You now see trade prices and trade-only parts across the site.</p>,
+    pending: <p class="flash pending"><strong>Trade application received.</strong> We'll email you when it's reviewed (usually within one business day).</p>,
+    rejected: <p class="flash bad"><strong>Trade application not approved.</strong> {cust.trade_note ?? ''} You can update your details and apply again.</p>,
+    none: null,
+  };
+  return page(
+    c,
+    'My account',
+    <div class="wrap section">
+      <div class="order-head"><h1>My account</h1>{cust.trade_status === 'approved' ? <span class="status-pill st-delivered">Trade account</span> : null}</div>
+      <p class="muted">{cust.email}</p>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      {statusBox[cust.trade_status]}
+      <div class="detail-grid">
+        <section class="panel">
+          <h2>My orders</h2>
+          {orders.length ? (
+            <table class="specs"><tbody>
+              {orders.map((o) => {
+                const link = trackingLink(o.carrier, o.tracking);
+                return <tr><th scope="row">{orderNo(o.id)}<div class="small muted">{String(o.created_at).slice(0, 10)}</div></th><td>{STATUS_LABEL[o.status as keyof typeof STATUS_LABEL]?.replace('Paid: order from supplier', 'Processing') ?? o.status} · {money(o.total_cents ?? o.subtotal_cents + o.shipping_cents)}{link ? <div><a href={link} target="_blank" rel="noopener">Track package</a></div> : null}</td></tr>;
+              })}
+            </tbody></table>
+          ) : <p class="muted">No orders yet.</p>}
+        </section>
+        {cust.trade_status === 'approved' ? (
+          <section class="panel">
+            <h2>Trade account</h2>
+            <p><strong>{cust.company}</strong></p>
+            <p class="muted">{TRADE_TYPES[cust.trade_type ?? ''] ?? ''} · {cust.province}</p>
+            <ul class="perks"><li><Ui.check /> Trade prices shown everywhere while signed in</li><li><Ui.check /> Trade-only parts unlocked</li><li><Ui.check /> Blind shipping on request (no prices in the box)</li></ul>
+          </section>
+        ) : cust.trade_status === 'pending' ? null : (
+          <form method="post" action="/account/trade-apply" class="panel form tight">
+            <h2>Apply for a trade account</h2>
+            <p class="muted">For licensed technicians and repair companies. We check your business details before approving.</p>
+            <label>Your name <input name="name" required maxlength={100} value={cust.name ?? ''} /></label>
+            <label>Company name <input name="company" required maxlength={120} value={cust.company ?? ''} /></label>
+            <label>Business number (CRA BN, 9 digits) <input name="business_number" required maxlength={20} pattern="[0-9 ]{9,15}[A-Za-z0-9 ]*" value={cust.business_number ?? ''} /></label>
+            <label>Trade licence / certificate number <span class="muted">(e.g. gas technician, refrigeration)</span><input name="licence" maxlength={60} value={cust.licence ?? ''} /></label>
+            <label>Phone <input name="phone" required maxlength={30} type="tel" value={cust.phone ?? ''} /></label>
+            <label>Trade
+              <select name="trade_type" required>{Object.entries(TRADE_TYPES).map(([k, v]) => <option value={k} selected={cust.trade_type === k}>{v}</option>)}</select>
+            </label>
+            <label>Province
+              <select name="province" required><option value="">Select</option>{PROVINCES.map((p) => <option selected={cust.province === p}>{p}</option>)}</select>
+            </label>
+            <label class="check"><input type="checkbox" name="agree" value="yes" required /> The details are correct and I'm buying for my business.</label>
+            <button class="btn btn-primary btn-lg" type="submit">Send application</button>
+          </form>
+        )}
+      </div>
+      <form method="post" action="/account/logout" style="margin-top:24px"><button class="btn" type="submit">Sign out</button></form>
+    </div>,
+  );
+});
+
+app.post('/account/login', async (c) => {
+  const f = await c.req.parseBody();
+  const email = normEmail(f.email);
+  if (!validEmail(email)) return page(c, 'Sign in', <div class="wrap section"><SignInForm note="Please enter a valid email address." /></div>);
+  const r = await requestLoginLink(c.env, email);
+  if (r === 'not_configured') {
+    return page(c, 'Sign in', <div class="wrap section narrow"><div class="flash bad">Sign-in emails aren't set up on this store yet. Please try again later or contact us.</div></div>);
+  }
+  // Same answer whether or not the email has an account, so nobody can probe for customers.
+  return c.redirect('/account?sent=1', 303);
+});
+
+app.get('/account/verify', async (c) => {
+  const cust = await verifyLoginLink(c, c.req.query('token') ?? '');
+  if (!cust) {
+    return page(c, 'Link expired', <div class="wrap section"><div class="page-head center-head"><h1>That sign-in link didn't work</h1><p class="muted">Links work once and expire after 20 minutes. Get a new one below.</p></div><SignInForm /></div>);
+  }
+  return c.redirect('/account', 303);
+});
+
+app.post('/account/logout', async (c) => {
+  await signOut(c);
+  return c.redirect('/', 303);
+});
+
+app.post('/account/trade-apply', async (c) => {
+  const cust = c.get('customer');
+  if (!cust) return c.redirect('/account', 303);
+  if (cust.trade_status === 'approved' || cust.trade_status === 'pending') return c.redirect('/account', 303);
+  const f = await c.req.parseBody();
+  const s = (k: string, n: number) => String(f[k] ?? '').trim().slice(0, n);
+  const bn = s('business_number', 20).replace(/\s/g, '');
+  const errs: string[] = [];
+  if (s('name', 100).length < 2) errs.push('name');
+  if (s('company', 120).length < 2) errs.push('company name');
+  if (!/^\d{9}([A-Za-z]{2}\d{4})?$/.test(bn)) errs.push('business number (9 digits, e.g. 123456789 or 123456789RT0001)');
+  if (s('phone', 30).replace(/\D/g, '').length < 10) errs.push('phone (10 digits)');
+  if (!TRADE_TYPES[s('trade_type', 20)]) errs.push('trade');
+  if (!PROVINCES.includes(s('province', 2))) errs.push('province');
+  if (f.agree !== 'yes') errs.push('confirmation tick');
+  if (errs.length) return c.redirect(`/account?msg=${encodeURIComponent(`Please check: ${errs.join(', ')}.`)}`, 303);
+  await c.env.DB.prepare(
+    "UPDATE customers SET name = ?1, company = ?2, business_number = ?3, licence = ?4, phone = ?5, trade_type = ?6, province = ?7, trade_status = 'pending', trade_note = NULL, applied_at = datetime('now') WHERE id = ?8 AND trade_status IN ('none','rejected')",
+  ).bind(s('name', 100), s('company', 120), bn, s('licence', 60) || null, s('phone', 30), s('trade_type', 20), s('province', 2), cust.id).run();
+  if (c.env.OWNER_EMAIL) {
+    const owner = { ...cust, email: c.env.OWNER_EMAIL } as Customer;
+    c.executionCtx.waitUntil(emailCustomer(c.env, owner, 'owner_trade_application', `New trade application: ${s('company', 120)}`,
+      `<h1 style="font-size:20px">New trade application</h1><p><strong>${s('company', 120).replace(/</g, '&lt;')}</strong> (${cust.email}) · ${s('province', 2)}</p><p><a href="${c.env.SITE_URL}/admin/trade">Review it</a></p>`,
+      `New trade application from ${s('company', 120)} (${cust.email}). Review: ${c.env.SITE_URL}/admin/trade`));
+  }
+  return c.redirect(`/account?msg=${encodeURIComponent('Application sent. We will email you when it is reviewed.')}`, 303);
 });
 
 // ---------- "Can't find your part?" ----------
@@ -1037,7 +1208,7 @@ app.get('/admin/', async (c) => {
     'Admin',
     <div class="wrap section">
       <h1>Store dashboard</h1>
-      <nav class="admin-nav" aria-label="Admin"><a href="/admin/products">Products &amp; CSV import</a><a href="/admin/summary">Daily summary</a><a href="/admin/emails">Email outbox</a></nav>
+      <nav class="admin-nav" aria-label="Admin"><a href="/admin/products">Products &amp; CSV import</a><a href="/admin/trade">Trade accounts</a><a href="/admin/summary">Daily summary</a><a href="/admin/emails">Email outbox</a></nav>
       <h2>Needs action</h2>
       <T
         head={['Order', 'Paid', 'Status', 'Customer', 'Prov.', 'Total', '']}
@@ -1335,7 +1506,7 @@ app.get('/admin/products/export.csv', async (c) => {
   return c.body(toCsv(await exportRows(c.env.DB)));
 });
 
-async function readCsvUpload(c: Context<{ Bindings: Env }>) {
+async function readCsvUpload(c: Context<AppEnv>) {
   const f = await c.req.parseBody();
   let text = '';
   if (f.file instanceof File) {
@@ -1461,6 +1632,80 @@ app.post('/admin/summary/send', async (c) => {
   const r = await sendDailySummary(c.env, true);
   const m = r.status === 'queued' ? 'Summary queued. Check the email outbox for its status.' : `Not sent: ${'reason' in r ? r.reason : ''}`;
   return c.redirect(`/admin/summary?msg=${encodeURIComponent(m)}`, 303);
+});
+
+// ---------- Trade applications (admin) ----------
+app.get('/admin/trade', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    "SELECT * FROM customers WHERE trade_status != 'none' ORDER BY CASE trade_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, applied_at DESC LIMIT 200",
+  ).all<Customer>();
+  const msg = c.req.query('msg');
+  return page(
+    c,
+    'Trade accounts',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Trade accounts</h1>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      <p class="muted">Check each business number (CRA Business Registry) and licence before approving. Approved accounts see trade prices and can buy trade-only parts.</p>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th scope="col">Status</th><th scope="col">Company</th><th scope="col">Contact</th><th scope="col">BN / licence</th><th scope="col">Trade · prov.</th><th scope="col">Applied</th><th scope="col">Decide</th></tr></thead>
+        <tbody>{results.length ? results.map((cu) => (
+          <tr>
+            <td><span class={`status-pill tr-${cu.trade_status}`}>{cu.trade_status}</span></td>
+            <td><strong>{cu.company}</strong></td>
+            <td>{cu.name}<div class="small">{cu.email}</div><div class="small">{cu.phone}</div></td>
+            <td>{cu.business_number}<div class="small">{cu.licence ?? '—'}</div></td>
+            <td>{TRADE_TYPES[cu.trade_type ?? ''] ?? cu.trade_type} · {cu.province}</td>
+            <td>{cu.applied_at}</td>
+            <td>
+              {cu.trade_status !== 'approved' ? <form method="post" action={`/admin/trade/${cu.id}/approve`}><button class="btn btn-primary" type="submit">Approve</button></form> : null}
+              {cu.trade_status === 'pending' ? (
+                <form method="post" action={`/admin/trade/${cu.id}/reject`} class="inline-reject">
+                  <label class="sr-only" for={`r-${cu.id}`}>Reason</label>
+                  <input id={`r-${cu.id}`} name="note" maxlength={200} placeholder="Reason (sent to them)" required />
+                  <button class="btn" type="submit">Reject</button>
+                </form>
+              ) : null}
+              {cu.trade_status === 'approved' ? <form method="post" action={`/admin/trade/${cu.id}/revoke`}><label class="check small"><input type="checkbox" name="confirm" value="yes" required /> confirm</label><button class="btn" type="submit">Remove trade access</button></form> : null}
+            </td>
+          </tr>
+        )) : <tr><td colspan={7}>No applications yet</td></tr>}</tbody>
+      </table></div>
+    </div>,
+  );
+});
+
+app.post('/admin/trade/:id/:action', async (c) => {
+  const id = Number(c.req.param('id'));
+  const action = c.req.param('action');
+  const cust = Number.isInteger(id) ? await c.env.DB.prepare('SELECT * FROM customers WHERE id = ?1').bind(id).first<Customer>() : null;
+  if (!cust) return c.notFound();
+  const f = await c.req.parseBody();
+  const back = (m: string) => c.redirect(`/admin/trade?msg=${encodeURIComponent(m)}`, 303);
+  const site = c.env.SITE_URL.replace(/\/$/, '');
+  if (action === 'approve') {
+    const r = await c.env.DB.prepare("UPDATE customers SET trade_status = 'approved', trade_note = NULL, decided_at = datetime('now') WHERE id = ?1 AND trade_status != 'approved'").bind(id).run();
+    if (r.meta.changes) await emailCustomer(c.env, cust, 'trade_approved', `Your ${c.env.BRAND} trade account is approved`,
+      `<h1 style="font-size:20px">Your trade account is approved</h1><p>Sign in at <a href="${site}/account">${site}/account</a> to see trade prices and trade-only parts.</p>`,
+      `Your ${c.env.BRAND} trade account is approved. Sign in at ${site}/account to see trade prices.`);
+    return back(`${cust.company ?? cust.email} approved.`);
+  }
+  if (action === 'reject') {
+    const note = String(f.note ?? '').trim().slice(0, 200);
+    if (!note) return back('Give a reason when rejecting.');
+    const r = await c.env.DB.prepare("UPDATE customers SET trade_status = 'rejected', trade_note = ?2, decided_at = datetime('now') WHERE id = ?1 AND trade_status = 'pending'").bind(id, note).run();
+    if (r.meta.changes) await emailCustomer(c.env, cust, 'trade_rejected', `About your ${c.env.BRAND} trade application`,
+      `<h1 style="font-size:20px">About your trade application</h1><p>We couldn't approve it yet: ${note.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</p><p>You can update your details and apply again at <a href="${site}/account">${site}/account</a>.</p>`,
+      `We couldn't approve your trade application yet: ${note}\nUpdate your details and apply again at ${site}/account`);
+    return back(`${cust.company ?? cust.email} rejected.`);
+  }
+  if (action === 'revoke') {
+    if (f.confirm !== 'yes') return back('Tick confirm to remove trade access.');
+    await c.env.DB.prepare("UPDATE customers SET trade_status = 'none', decided_at = datetime('now') WHERE id = ?1").bind(id).run();
+    return back(`Trade access removed for ${cust.company ?? cust.email}.`);
+  }
+  return c.notFound();
 });
 
 // ---------- Email outbox ----------

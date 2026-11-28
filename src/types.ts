@@ -12,6 +12,7 @@ export type Env = {
   FLAT_SHIPPING_CENTS: string;
   STRIPE_AUTOMATIC_TAX: string;
   STRIPE_SECRET_KEY?: string;
+  STRIPE_API_BASE?: string; // tests only: point Stripe calls at a fake server
   STRIPE_WEBHOOK_SECRET?: string;
   ADMIN_PASSWORD?: string;
   RESEND_API_KEY?: string;
@@ -41,6 +42,9 @@ export type Product = {
   supplier: string | null;
   image_url: string | null;
   is_sample: number;
+  cost_cents?: number | null;
+  trade_price_cents?: number | null;
+  trade_only?: number;
 };
 
 export const DEPARTMENTS: Record<string, { name: string; code: string; blurb: string }> = {

@@ -46,8 +46,9 @@ export const PAGES: Record<string, Pg> = {
   trade: {
     title: 'Trade accounts for contractors',
     sections: [
-      { p: ['Trade pricing, monthly invoicing and quick reorder lists for HVAC, appliance and auto technicians.'] },
-      { h: 'Apply', p: ['Email [sales@YOURDOMAIN.ca] with your company name, trade licence or business number, and the parts you buy most. We reply within one business day.'] },
+      { p: ['Trade pricing and access to trade-only parts for HVAC, appliance and auto technicians. Monthly invoicing and quick reorder lists are coming soon.'] },
+      { h: 'How to apply', p: ['1. Sign in at /account with your work email (no password, we email you a link).', '2. Fill in the trade application: company, CRA business number, licence number, phone and province.', '3. We check your details, usually within one business day, and email you. Once approved, trade prices show everywhere on the site while you are signed in.'] },
+      { h: 'Trade-only parts', p: ['Some parts, such as refrigerant and gas valves, are sold only to approved trade accounts (licensed technicians).'] },
     ],
   },
 };
@@ -58,7 +59,7 @@ export const ContentPage = ({ page, brand }: { page: Pg; brand: string }) => (
     {page.sections.map((s) => (
       <>
         {s.h ? <h2>{s.h}</h2> : null}
-        {s.p.map((t) => <p>{t.replace('We are', `${brand} is`)}</p>)}
+        {s.p.map((t) => <p>{t.replace('We are', `${brand} is`).split('/account').map((part, i, arr) => (i < arr.length - 1 ? <>{part}<a href="/account">/account</a></> : part))}</p>)}
       </>
     ))}
   </div>

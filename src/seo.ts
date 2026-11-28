@@ -136,7 +136,7 @@ export function robotsTxt(env: Env) {
 // ---------- Google Merchant Center feed ----------
 export async function merchantFeed(env: Env) {
   const { results } = await env.DB.prepare(
-    "SELECT * FROM products WHERE active = 1 AND is_sample = 0 AND image_url IS NOT NULL AND image_url != '' ORDER BY id",
+    "SELECT * FROM products WHERE active = 1 AND is_sample = 0 AND trade_only = 0 AND image_url IS NOT NULL AND image_url != '' ORDER BY id",
   ).all<Product>();
   const freeMin = Number(env.FREE_SHIPPING_MIN_CENTS);
   const flat = (Number(env.FLAT_SHIPPING_CENTS) / 100).toFixed(2);
