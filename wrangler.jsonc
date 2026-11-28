@@ -9,6 +9,7 @@
   ],
   "vars": {
     "BRAND": "PartsNorth",
+    "THEME": "fire",
     "SITE_URL": "http://localhost:8787",
     "FREE_SHIPPING_MIN_CENTS": "9900",
     "FLAT_SHIPPING_CENTS": "1200",

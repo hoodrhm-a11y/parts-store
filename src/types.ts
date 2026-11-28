@@ -2,6 +2,7 @@ export type Env = {
   DB: D1Database;
   ASSETS: Fetcher;
   BRAND: string;
+  THEME?: string;
   SITE_URL: string;
   FREE_SHIPPING_MIN_CENTS: string;
   FLAT_SHIPPING_CENTS: string;

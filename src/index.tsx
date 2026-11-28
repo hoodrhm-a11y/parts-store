@@ -13,7 +13,7 @@ const app = new Hono<{ Bindings: Env }>();
 
 const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string; active?: string } = {}) =>
   c.html(
-    <Layout brand={c.env.BRAND} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}>
+    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}>
       {body}
     </Layout>,
   );
@@ -151,7 +151,7 @@ app.get('/', async (c) => {
         </div>
       </section>
 
-      <section class="wrap section">
+      <section class="section-alt"><div class="wrap section">
         <div class="section-head"><h2>Shop by part type</h2><a href="/d/hvac">See all HVAC →</a></div>
         <div class="type-grid">
           {types.filter((t) => t.department === 'hvac').slice(0, 12).map((t) => (
@@ -161,7 +161,7 @@ app.get('/', async (c) => {
             </a>
           ))}
         </div>
-      </section>
+      </div></section>
 
       <section class="wrap section">
         <div class="section-head"><h2>Popular HVAC parts</h2><a href="/d/hvac">View all →</a></div>

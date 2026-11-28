@@ -2,7 +2,7 @@ import type { Child } from 'hono/jsx';
 import { DEPARTMENTS } from './types';
 import { Ui } from './icons';
 
-export const Layout = (props: { brand: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string }) => (
+export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string }) => (
   <html lang="en">
     <head>
       <meta charset="utf-8" />
@@ -14,7 +14,7 @@ export const Layout = (props: { brand: string; title: string; cartCount: number;
       <link rel="stylesheet" href="/styles.css" />
       <script src="/app.js" defer></script>
     </head>
-    <body>
+    <body data-theme={props.theme ?? 'fire'}>
       <a class="skip" href="#main">Skip to content</a>
       <div class="strip">
         <div class="wrap strip-inner">
