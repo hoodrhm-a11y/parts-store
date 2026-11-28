@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { basicAuth } from 'hono/basic-auth';
-import { Layout } from './layout';
+import { Layout, type SeoOpts } from './layout';
+import { abs, breadcrumbSchema, merchantFeed, oemNumbers, productSchema, productsReplacing, robotsTxt, siteSchema, sitemapIndexXml, sitemapUrls, sitemapXml, SITEMAP_CHUNK } from './seo';
 import { DEPARTMENTS, money, type Env, type Product } from './types';
 import { searchProducts, logSearch } from './search';
 import { readCart, writeCart, cartCount, clampQty, type Cart } from './cart';
@@ -17,12 +18,18 @@ import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, no
 
 const app = new Hono<{ Bindings: Env }>();
 
-const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string; active?: string } = {}) =>
-  c.html(
-    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}>
+const PRIVATE_PATHS = /^\/(admin|cart|checkout|search|request|order|find\/photo)(\/|$)/;
+
+const page = (c: Context<{ Bindings: Env }>, title: string, body: any, opts: { q?: string; description?: string; active?: string } & SeoOpts = {}) => {
+  // Never index private pages, form results (POST) or filtered views.
+  const noindex = opts.noindex || c.req.method !== 'GET' || PRIVATE_PATHS.test(new URL(c.req.url).pathname);
+  return c.html(
+    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active}
+      canonical={noindex ? undefined : opts.canonical} noindex={noindex} ogImage={opts.ogImage} ogType={opts.ogType} schema={noindex ? [] : opts.schema}>
       {body}
     </Layout>,
   );
+};
 
 /** "Order today, ships by Tue, Dec 2" from a range like "1-3" business days. */
 function shipBy(range: string, from = new Date()) {
@@ -222,7 +229,7 @@ app.get('/', async (c) => {
         </div>
       </section>
     </>,
-    { description: 'HVAC, appliance, auto parts and water filters shipped from Canada. Search by part number, model number or specs.' },
+    { description: 'HVAC, appliance, auto parts and water filters shipped from Canada. Search by part number, model number or specs.', canonical: abs(c.env, '/'), schema: siteSchema(c.env) },
   );
 });
 
@@ -323,7 +330,13 @@ app.get('/d/:dept', async (c) => {
         </div>
       </div>
     </div>,
-    { active: key },
+    {
+      active: key,
+      description: `${cat || dept.name} parts shipped from Canada. ${dept.blurb}`,
+      canonical: abs(c.env, cat ? `/d/${key}?cat=${encodeURIComponent(cat)}` : `/d/${key}`),
+      noindex: Object.keys(chosen).length > 0 || inStockOnly || sort !== 'relevance',
+      schema: [breadcrumbSchema(c.env, [['Home', '/'], [dept.name, `/d/${key}`], ...(cat ? [[cat, `/d/${key}?cat=${encodeURIComponent(cat)}`] as [string, string]] : [])])],
+    },
   );
 });
 
@@ -358,8 +371,71 @@ app.get('/e/:slug', async (c) => {
       <div class="grid grid-4">{results.map((p) => <ProductCard p={p} />)}</div>
       <div class="empty-box" style="margin-top:28px"><h2>Something else is wrong with your {e.name.toLowerCase()}?</h2><p>Describe the problem and our AI suggests the likely parts.</p><a class="btn btn-primary" href="/find">Open the AI part finder</a></div>
     </div>,
-    { active: e.dept },
+    {
+      active: e.dept,
+      description: `${e.name} replacement parts shipped from Canada: ${e.categories.join(', ')}.`,
+      canonical: abs(c.env, `/e/${slug}`),
+      schema: [breadcrumbSchema(c.env, [['Home', '/'], [dept?.name ?? e.dept, `/d/${e.dept}`], [e.name, `/e/${slug}`]])],
+    },
   );
+});
+
+// ---------- SEO: replacement pages, sitemap, robots, Google Shopping feed ----------
+app.get('/replacement/:oem', async (c) => {
+  const oem = decodeURIComponent(c.req.param('oem')).toUpperCase();
+  if (!/^[A-Z0-9-]{4,40}$/.test(oem)) return c.notFound();
+  const results = await productsReplacing(c.env.DB, oem);
+  if (!results.length) return c.notFound(); // no thin, empty pages for Google
+  const brands = [...new Set(results.map((p) => (p.replaces ?? '').split(/[,;]/).find((x) => x.toUpperCase().includes(oem))?.trim().split(/\s+/)[0]).filter(Boolean))];
+  const lead = brands.length && !/\d/.test(brands[0]!) ? `${brands[0]} ` : '';
+  return page(
+    c,
+    `${oem} replacement`,
+    <div class="wrap section">
+      <nav class="crumbs" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span>{oem} replacement</nav>
+      <div class="page-head">
+        <h1>{lead}{oem} replacement</h1>
+        <p class="muted">{results.length} part{results.length === 1 ? '' : 's'} that replace{results.length === 1 ? 's' : ''} {oem}. Shipped from Canada, no border fees. Always compare the specs on your old part.</p>
+      </div>
+      <div class="grid grid-4" style="margin-top:20px">{results.map((p) => <ProductCard p={p} />)}</div>
+      <div class="empty-box" style="margin-top:28px"><h2>Not sure it's the right one?</h2><p>Send us your equipment's model number and we'll confirm the fit.</p><a class="btn btn-primary" href={`/request?part=${encodeURIComponent(oem)}`}>Ask a parts expert</a></div>
+    </div>,
+    {
+      description: `Replacement for ${lead}${oem}: ${results.slice(0, 3).map((p) => p.name).join('; ')}. Ships from Canada, no border fees.`.slice(0, 300),
+      canonical: abs(c.env, `/replacement/${encodeURIComponent(oem)}`),
+      schema: [
+        breadcrumbSchema(c.env, [['Home', '/'], [`${oem} replacement`, `/replacement/${encodeURIComponent(oem)}`]]),
+        { '@context': 'https://schema.org', '@type': 'ItemList', itemListElement: results.map((p, i) => ({ '@type': 'ListItem', position: i + 1, url: abs(c.env, `/p/${p.slug}`) })) },
+      ],
+    },
+  );
+});
+
+app.get('/robots.txt', (c) => c.text(robotsTxt(c.env)));
+
+async function allSitemapUrls(env: Env) {
+  return sitemapUrls(env, Object.keys(EQUIPMENT), Object.keys(PAGES));
+}
+
+app.get('/sitemap.xml', async (c) => {
+  const urls = await allSitemapUrls(c.env);
+  c.header('Content-Type', 'application/xml; charset=utf-8');
+  if (urls.length <= SITEMAP_CHUNK) return c.body(sitemapXml(urls));
+  return c.body(sitemapIndexXml(c.env, Math.ceil(urls.length / SITEMAP_CHUNK)));
+});
+
+app.get('/:file{sitemap-[0-9]+\\.xml}', async (c) => {
+  const n = Number(c.req.param('file').replace(/\D/g, ''));
+  const urls = await allSitemapUrls(c.env);
+  const part = urls.slice((n - 1) * SITEMAP_CHUNK, n * SITEMAP_CHUNK);
+  if (n < 1 || !part.length) return c.notFound();
+  c.header('Content-Type', 'application/xml; charset=utf-8');
+  return c.body(sitemapXml(part));
+});
+
+app.get('/feeds/google-shopping.xml', async (c) => {
+  c.header('Content-Type', 'application/xml; charset=utf-8');
+  return c.body(await merchantFeed(c.env));
 });
 
 // ---------- Search (every query is logged, including ones with no results) ----------
@@ -404,9 +480,11 @@ app.get('/p/:slug', async (c) => {
     .bind(p.department, p.category)
     .all<Product>();
   const inStock = p.stock_status === 'in_stock';
+  const oems = oemNumbers(p.replaces);
+  const metaDesc = `${p.name}${p.mpn ? ` (part # ${p.mpn})` : ''}. ${p.replaces ? `Replaces ${p.replaces}. ` : ''}${inStock ? 'In stock, ships' : 'Ships'} from Canada, no border fees.`.slice(0, 300);
   return page(
     c,
-    p.name,
+    `${p.mpn && !p.name.includes(p.mpn) ? `${p.mpn} ` : ''}${p.name}`,
     <div class="wrap section">
       <nav class="crumbs" aria-label="Breadcrumb">
         <a href="/">Home</a><span>/</span><a href={`/d/${p.department}`}>{dept?.name}</a><span>/</span><a href={`/d/${p.department}?cat=${encodeURIComponent(p.category)}`}>{p.category}</a>
@@ -459,6 +537,7 @@ app.get('/p/:slug', async (c) => {
         <section class="panel">
           <h2>Compatibility</h2>
           {p.replaces ? <><h3>Replaces</h3><p>{p.replaces}</p></> : null}
+          {oems.length && !p.is_sample ? <p class="oem-links">{oems.map((o) => <a class="chip" href={`/replacement/${encodeURIComponent(o)}`}>{o} replacement</a>)}</p> : null}
           {p.fits ? <><h3>Fits</h3><p>{p.fits}</p></> : null}
           <p class="small muted">Always compare the specs printed on your old part before ordering.</p>
         </section>
@@ -471,7 +550,18 @@ app.get('/p/:slug', async (c) => {
         </section>
       ) : null}
     </div>,
-    { description: `${p.name}${p.mpn ? ` (${p.mpn})` : ''}. ${p.replaces ? `Replaces ${p.replaces}. ` : ''}Ships from Canada.`, active: p.department },
+    {
+      description: metaDesc,
+      active: p.department,
+      canonical: abs(c.env, `/p/${p.slug}`),
+      noindex: p.is_sample === 1, // demo products stay out of Google
+      ogImage: p.image_url ?? undefined,
+      ogType: 'product',
+      schema: [
+        productSchema(c.env, p, specs),
+        breadcrumbSchema(c.env, [['Home', '/'], [dept?.name ?? p.department, `/d/${p.department}`], [p.category, `/d/${p.department}?cat=${encodeURIComponent(p.category)}`], [p.name, `/p/${p.slug}`]]),
+      ],
+    },
   );
 });
 
@@ -750,7 +840,7 @@ app.get('/find', (c) =>
       </div>
       <FinderForms />
     </div>,
-    { description: 'Describe your HVAC, appliance or auto problem, or upload a photo of the part label, and get the matching replacement parts.' },
+    { description: 'Describe your HVAC, appliance or auto problem, or upload a photo of the part label, and get the matching replacement parts.', canonical: abs(c.env, '/find') },
   ),
 );
 
@@ -904,7 +994,7 @@ app.post('/request', async (c) => {
 app.get('/pages/:slug', (c) => {
   const pg = PAGES[c.req.param('slug')];
   if (!pg) return c.notFound();
-  return page(c, pg.title, <ContentPage page={pg} brand={c.env.BRAND} />);
+  return page(c, pg.title, <ContentPage page={pg} brand={c.env.BRAND} />, { canonical: abs(c.env, `/pages/${c.req.param('slug')}`) });
 });
 
 // ---------- Admin: orders + customer data (password protected) ----------

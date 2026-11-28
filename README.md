@@ -79,3 +79,15 @@ Until then, emails are kept in the outbox as "not configured" and can be sent la
 Every morning (11:30 UTC = 6:30 am Toronto in winter, 7:30 am in summer) the owner gets yesterday's
 orders, sales, profit on parts, orders waiting, late supplier orders, part requests and searches with
 no results. Preview it and "Send it to me now" at `/admin/summary`. Needs `OWNER_EMAIL` and email sending set up.
+
+## SEO (built in)
+- Every real product has its own page with the part number in the title, a meta description,
+  canonical URL, social preview tags and Google Product structured data (price CAD, stock, brand, MPN).
+- **Replacement pages**: every OEM number in a product's `replaces` column gets `/replacement/<NUMBER>`
+  listing the parts that replace it (only created when at least one real product matches).
+- `/sitemap.xml` lists home, departments, categories, equipment, info pages, real products and
+  replacement pages (splits into `/sitemap-N.xml` above 10,000 URLs). Submit it in Google Search Console.
+- `/robots.txt` keeps admin, cart, checkout, search, request and order pages out of Google.
+- Demo/sample products, search results, filtered/sorted views and form results are `noindex`.
+- `/feeds/google-shopping.xml`: Google Merchant Center feed (real, active products **with a photo**).
+  Add it in Merchant Center → Products → Feeds as a scheduled fetch.

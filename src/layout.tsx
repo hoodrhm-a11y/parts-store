@@ -1,14 +1,27 @@
 import type { Child } from 'hono/jsx';
 import { DEPARTMENTS } from './types';
 import { Ui } from './icons';
+import { jsonLd } from './seo';
 
-export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string }) => (
+export type SeoOpts = { canonical?: string; noindex?: boolean; ogImage?: string; ogType?: string; schema?: unknown[] };
+
+export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string } & SeoOpts) => (
   <html lang="en">
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>{props.title} | {props.brand}</title>
       {props.description ? <meta name="description" content={props.description} /> : null}
+      {props.noindex ? <meta name="robots" content="noindex, follow" /> : null}
+      {props.canonical ? <link rel="canonical" href={props.canonical} /> : null}
+      <meta property="og:site_name" content={props.brand} />
+      <meta property="og:title" content={`${props.title} | ${props.brand}`} />
+      <meta property="og:type" content={props.ogType ?? 'website'} />
+      {props.canonical ? <meta property="og:url" content={props.canonical} /> : null}
+      {props.description ? <meta property="og:description" content={props.description} /> : null}
+      {props.ogImage ? <meta property="og:image" content={props.ogImage} /> : null}
+      <meta name="twitter:card" content={props.ogImage ? 'summary_large_image' : 'summary'} />
+      {(props.schema ?? []).map((s) => <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLd(s) }}></script>)}
       <link rel="preconnect" href="https://fonts.googleapis.com" />
       <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
       <link rel="stylesheet" href="/styles.css" />
