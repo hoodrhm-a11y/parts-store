@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "parts-store",
+  "main": "src/index.tsx",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "parts-store", "database_id": "REPLACE_AFTER_wrangler_d1_create" }
+  ],
+  "vars": {
+    "BRAND": "PartsNorth",
+    "SITE_URL": "http://localhost:8787",
+    "FREE_SHIPPING_MIN_CENTS": "9900",
+    "FLAT_SHIPPING_CENTS": "1200",
+    "STRIPE_AUTOMATIC_TAX": "false"
+  }
+  // Secrets (set with `wrangler secret put` / .dev.vars, never committed):
+  // STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, ADMIN_PASSWORD
+}
