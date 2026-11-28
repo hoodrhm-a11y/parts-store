@@ -40,3 +40,28 @@ registration is entered in Stripe.
 
 ## Change the brand
 Edit `BRAND` in `wrangler.jsonc`. Fill in the `[PLACEHOLDERS]` in `src/pages.tsx` and `src/layout.tsx`.
+
+## Orders: what happens after a customer pays
+1. Stripe confirms payment, and the order becomes **Paid** with the customer's shipping address.
+2. Emails go out (once each, even if Stripe repeats the message):
+   - **You**: "New paid order" alert (needs `OWNER_EMAIL`)
+   - **Customer**: "We got your order"
+3. In `/admin/`, **Needs action** lists paid orders. Open one:
+   - **Copy order** for each supplier (parts, customer address, "blind ship" note), place it with the supplier
+   - Click **I've ordered it from the supplier**
+4. When the supplier sends tracking: choose the carrier, enter the number, **Mark shipped**
+   (the customer gets a "your order shipped" email with a tracking link)
+5. **Mark delivered** (customer gets a delivered email). Cancelling needs a confirm tick
+   and sends a cancellation email; refund the payment in Stripe.
+
+Orders can only move forward (paid → ordered → shipped → delivered).
+Every email is saved in `/admin/emails`; failed ones can be sent again.
+
+### Turning on email sending (Resend)
+1. Create a free account at resend.com and verify your domain (needs your own domain).
+2. In Cloudflare → parts-store → Settings → Variables and Secrets add:
+   - Secret `RESEND_API_KEY`
+   - Variable `EMAIL_FROM`, e.g. `PartsNorth <orders@yourdomain.ca>`
+   - Variable `OWNER_EMAIL` (where new-order alerts go)
+   - Variable `SUPPORT_EMAIL` (customers' replies go here)
+Until then, emails are kept in the outbox as "not configured" and can be sent later.

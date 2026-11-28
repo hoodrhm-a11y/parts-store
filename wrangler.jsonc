@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-01",
   "assets": { "directory": "./public" },
   "ai": { "binding": "AI" },
+  // Keep variables added in the Cloudflare dashboard (OWNER_EMAIL, EMAIL_FROM, SUPPORT_EMAIL) on every deploy.
+  "keep_vars": true,
   "d1_databases": [
     { "binding": "DB", "database_name": "parts-store", "database_id": "fe4aedcf-449c-45b7-a277-5017c2afdc08", "migrations_dir": "migrations" }
   ],
@@ -17,5 +19,6 @@
     "STRIPE_AUTOMATIC_TAX": "false"
   }
   // Secrets (set with `wrangler secret put` / .dev.vars, never committed):
-  // STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, ADMIN_PASSWORD
+  // STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, ADMIN_PASSWORD, RESEND_API_KEY
+  // Dashboard variables (not in this public file): OWNER_EMAIL, EMAIL_FROM, SUPPORT_EMAIL
 }

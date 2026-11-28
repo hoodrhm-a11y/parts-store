@@ -14,6 +14,11 @@ export type Env = {
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   ADMIN_PASSWORD?: string;
+  RESEND_API_KEY?: string;
+  RESEND_API_URL?: string;
+  EMAIL_FROM?: string;
+  OWNER_EMAIL?: string;
+  SUPPORT_EMAIL?: string;
 };
 
 export type Product = {

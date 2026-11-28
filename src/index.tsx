@@ -10,6 +10,7 @@ import { ContentPage, PAGES } from './pages';
 import { PartIcon, DEPT_TINT, Ui } from './icons';
 import { diagnose, readLabel, labelQuery } from './ai';
 import { EQUIPMENT, EquipmentArt } from './equipment';
+import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -645,25 +646,46 @@ app.post('/webhooks/stripe', async (c) => {
   const payload = await c.req.text();
   if (!(await verifyStripeSignature(payload, c.req.header('stripe-signature'), secret))) return c.text('Bad signature', 400);
   const event = JSON.parse(payload) as { type: string; data: { object: any } };
-  if (event.type === 'checkout.session.completed') {
+  if (event.type === 'checkout.session.completed' && event.data.object?.payment_status !== 'unpaid') {
     const s = event.data.object;
-    const addr = s.shipping_details?.address ?? s.customer_details?.address ?? {};
-    await c.env.DB.prepare(
+    // Newer Stripe API versions put the shipping address under collected_information.
+    const ship = s.collected_information?.shipping_details ?? s.shipping_details ?? null;
+    const addr = ship?.address ?? s.customer_details?.address ?? {};
+    const res = await c.env.DB.prepare(
       `UPDATE orders SET status = 'paid', email = ?1, customer_name = ?2, province = ?3, city = ?4,
-         shipping_cents = ?5, tax_cents = ?6, total_cents = ?7, paid_at = datetime('now')
-       WHERE stripe_session_id = ?8 AND status = 'pending'`,
+         shipping_cents = ?5, tax_cents = ?6, total_cents = ?7, phone = ?8, address_line1 = ?9,
+         address_line2 = ?10, postal_code = ?11, paid_at = datetime('now')
+       WHERE stripe_session_id = ?12 AND status = 'pending'`,
     )
       .bind(
         s.customer_details?.email ?? null,
-        s.shipping_details?.name ?? s.customer_details?.name ?? null,
+        ship?.name ?? s.customer_details?.name ?? null,
         addr.state ?? null,
         addr.city ?? null,
         s.total_details?.amount_shipping ?? 0,
         s.total_details?.amount_tax ?? 0,
         s.amount_total ?? null,
+        s.customer_details?.phone ?? null,
+        addr.line1 ?? null,
+        addr.line2 ?? null,
+        addr.postal_code ?? null,
         s.id,
       )
       .run();
+    // Only the first delivery of this event changes the row, so emails go out exactly once.
+    if (res.meta.changes > 0) {
+      const row = await c.env.DB.prepare('SELECT id FROM orders WHERE stripe_session_id = ?1').bind(s.id).first<{ id: number }>();
+      if (row) {
+        c.executionCtx.waitUntil(
+          (async () => {
+            const data = await loadOrder(c.env.DB, row.id);
+            if (!data) return;
+            await notify(c.env, c.env.DB, 'owner_new_order', data.o, data.items);
+            await notify(c.env, c.env.DB, 'order_received', data.o, data.items);
+          })(),
+        );
+      }
+    }
   }
   return c.json({ received: true });
 });
@@ -885,12 +907,23 @@ app.get('/pages/:slug', (c) => {
 // ---------- Admin: orders + customer data (password protected) ----------
 app.use('/admin/*', async (c, next) => {
   if (!c.env.ADMIN_PASSWORD) return c.text('Admin disabled (set ADMIN_PASSWORD).', 503);
+  // Browsers resend the admin login automatically, so block admin form posts that come from other websites.
+  if (c.req.method === 'POST') {
+    const origin = c.req.header('origin') ?? c.req.header('referer') ?? '';
+    let sameSite = false;
+    try {
+      sameSite = new URL(origin).host === new URL(c.req.url).host;
+    } catch {}
+    if (!sameSite) return c.text('Blocked: admin changes must come from this site.', 403);
+  }
   return basicAuth({ username: 'admin', password: c.env.ADMIN_PASSWORD })(c, next);
 });
 
 app.get('/admin/', async (c) => {
   const db = c.env.DB;
-  const [orders, topSearches, missed, requests, provinces, sellers] = await Promise.all([
+  const [todo, failedEmails, orders, topSearches, missed, requests, provinces, sellers] = await Promise.all([
+    db.prepare("SELECT * FROM orders WHERE status IN ('paid','ordered_from_supplier') ORDER BY paid_at ASC LIMIT 100").all<any>(),
+    db.prepare("SELECT COUNT(*) n FROM email_outbox WHERE status IN ('failed','not_configured')").all<any>(),
     db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 50').all<any>(),
     db.prepare("SELECT query, COUNT(*) n, MAX(results) r FROM search_log WHERE created_at > datetime('now','-30 days') GROUP BY lower(query) ORDER BY n DESC LIMIT 25").all<any>(),
     db.prepare("SELECT query, COUNT(*) n FROM search_log WHERE results = 0 AND created_at > datetime('now','-30 days') GROUP BY lower(query) ORDER BY n DESC LIMIT 25").all<any>(),
@@ -911,6 +944,21 @@ app.get('/admin/', async (c) => {
     'Admin',
     <div class="wrap section">
       <h1>Store dashboard</h1>
+      <p><a href="/admin/emails">Email outbox →</a></p>
+      <h2>Needs action</h2>
+      <T
+        head={['Order', 'Paid', 'Status', 'Customer', 'Prov.', 'Total', '']}
+        rows={todo.results.map((o) => [
+          orderNo(o.id),
+          o.paid_at,
+          <span class={`status-pill st-${o.status}`}>{STATUS_LABEL[o.status as keyof typeof STATUS_LABEL] ?? o.status}</span>,
+          o.customer_name,
+          o.province,
+          o.total_cents != null ? money(o.total_cents) : '',
+          <a class="btn btn-primary" href={`/admin/orders/${o.id}`}>{o.status === 'paid' ? 'Send to supplier' : 'Add tracking'}</a>,
+        ])}
+      />
+      {failedEmails.results[0]?.n ? <p class="notice"><strong>{failedEmails.results[0].n} email(s) not sent.</strong> <a href="/admin/emails">Open the outbox</a></p> : null}
       <h2>Best sellers (paid orders) → candidates to stock yourself</h2>
       <T head={['SKU', 'Part', 'Units', 'Revenue']} rows={sellers.results.map((s) => [s.sku, s.name, s.units, money(s.rev)])} />
       <h2>Searches with NO results (last 30 days) → parts to add next</h2>
@@ -925,9 +973,9 @@ app.get('/admin/', async (c) => {
       <T
         head={['#', 'When', 'Status', 'Customer', 'Type', 'Prov.', 'Total', 'Update']}
         rows={orders.results.map((o) => [
-          <a href={`/admin/orders/${o.id}`}>{o.id}</a>,
+          <a href={`/admin/orders/${o.id}`}>{orderNo(o.id)}</a>,
           o.created_at,
-          o.status,
+          STATUS_LABEL[o.status as keyof typeof STATUS_LABEL] ?? o.status,
           o.email,
           o.customer_type,
           o.province,
@@ -941,41 +989,216 @@ app.get('/admin/', async (c) => {
 
 app.get('/admin/orders/:id', async (c) => {
   const id = Number(c.req.param('id'));
-  const o = await c.env.DB.prepare('SELECT * FROM orders WHERE id = ?1').bind(id).first<any>();
-  if (!o) return c.notFound();
-  const { results: items } = await c.env.DB.prepare('SELECT * FROM order_items WHERE order_id = ?1').bind(id).all<any>();
+  if (!Number.isInteger(id) || id < 1) return c.notFound();
+  const data = await loadOrder(c.env.DB, id);
+  if (!data) return c.notFound();
+  const { o, items } = data;
+  const { results: emails } = await c.env.DB.prepare('SELECT id, kind, to_email, status, error, sent_at, created_at FROM email_outbox WHERE order_id = ?1 ORDER BY id').bind(id).all<any>();
+  const bySupplier = new Map<string, ItemRow[]>();
+  for (const i of items) {
+    const k = i.supplier || 'UNASSIGNED';
+    bySupplier.set(k, [...(bySupplier.get(k) ?? []), i]);
+  }
+  const msg = c.req.query('msg');
+  const err = c.req.query('err');
+  const link = trackingLink(o.carrier, o.tracking);
+  const steps = nextSteps(o.status);
   return page(
     c,
-    `Order ${id}`,
-    <div class="wrap section narrow">
+    `Order ${orderNo(id)}`,
+    <div class="wrap section">
       <p><a href="/admin/">← Dashboard</a></p>
-      <h1>Order #{id}</h1>
-      <div class="card">
-        <p><strong>Status:</strong> {o.status} · <strong>Customer:</strong> {o.customer_name} ({o.email}) · {o.city}, {o.province}</p>
-        <p><strong>Subtotal</strong> {money(o.subtotal_cents)} · <strong>Shipping</strong> {money(o.shipping_cents)} · <strong>Tax</strong> {money(o.tax_cents)} · <strong>Total</strong> {o.total_cents != null ? money(o.total_cents) : '-'}</p>
-        <h2 class="h3">Order these from the supplier (ship to the customer, blind)</h2>
-        <ul>{items.map((i) => <li>{i.qty} × {i.name} ({i.sku}) · supplier: {i.supplier ?? '-'}</li>)}</ul>
-        <form method="post" action={`/admin/orders/${id}`} class="form">
-          <label>Status
-            <select name="status">
-              {['pending', 'paid', 'ordered_from_supplier', 'shipped', 'cancelled'].map((s) => <option value={s} selected={s === o.status}>{s}</option>)}
-            </select>
-          </label>
-          <label>Tracking number <input name="tracking" value={o.tracking ?? ''} maxlength={120} /></label>
-          <button class="btn btn-primary" type="submit">Save</button>
-        </form>
+      <div class="order-head">
+        <h1>Order {orderNo(id)}</h1>
+        <span class={`status-pill st-${o.status}`}>{STATUS_LABEL[o.status as keyof typeof STATUS_LABEL] ?? o.status}</span>
+      </div>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      {err ? <p class="flash bad" role="alert">{err}</p> : null}
+
+      <ol class="timeline" aria-label="Order progress">
+        {[['Paid', o.paid_at], ['Ordered from supplier', o.ordered_at], ['Shipped', o.shipped_at], ['Delivered', o.delivered_at]].map(([l, t]) => (
+          <li class={t ? 'done' : ''}><strong>{l}</strong><span>{t ?? '—'}</span></li>
+        ))}
+      </ol>
+
+      <div class="detail-grid">
+        <section class="panel">
+          <h2>Customer</h2>
+          <p><strong>{o.customer_name ?? '—'}</strong> · {o.customer_type === 'contractor' ? 'Contractor' : 'Homeowner'}</p>
+          <p>{o.email ?? '—'}{o.phone ? ` · ${o.phone}` : ''}</p>
+          <p class="muted">{addressLines(o).slice(1, 4).join(', ')}</p>
+          <table class="specs">
+            <tbody>
+              <tr><th scope="row">Subtotal</th><td>{money(o.subtotal_cents)}</td></tr>
+              <tr><th scope="row">Shipping</th><td>{o.shipping_cents ? money(o.shipping_cents) : 'Free'}</td></tr>
+              <tr><th scope="row">Tax</th><td>{money(o.tax_cents)}</td></tr>
+              <tr><th scope="row">Total paid</th><td><strong>{o.total_cents != null ? money(o.total_cents) : '—'}</strong></td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="panel">
+          <h2>Next step</h2>
+          {o.status === 'pending' ? <p class="muted">Waiting for payment. Nothing to do yet.</p> : null}
+          {o.status === 'paid' ? (
+            <form method="post" action={`/admin/orders/${id}/ordered`} class="form tight">
+              <p>1. Copy the supplier order below and place it on the supplier's site or email.<br />2. Then confirm here.</p>
+              <label>Supplier order number <span class="muted">(optional)</span><input name="supplier_ref" maxlength={80} /></label>
+              <button class="btn btn-primary" type="submit">I've ordered it from the supplier</button>
+            </form>
+          ) : null}
+          {o.status === 'ordered_from_supplier' ? (
+            <form method="post" action={`/admin/orders/${id}/shipped`} class="form tight">
+              <p>When the supplier sends tracking, enter it here. The customer gets a "your order shipped" email with a tracking link.</p>
+              <label>Carrier
+                <select name="carrier" required>
+                  <option value="">Choose carrier</option>
+                  {Object.entries(CARRIERS).map(([k, v]) => <option value={k}>{v.name}</option>)}
+                </select>
+              </label>
+              <label>Tracking number <input name="tracking" required maxlength={60} pattern="[A-Za-z0-9 -]{6,60}" title="Letters, numbers, spaces or dashes (6-60)" /></label>
+              <button class="btn btn-primary" type="submit">Mark shipped and email customer</button>
+            </form>
+          ) : null}
+          {o.status === 'shipped' ? (
+            <div>
+              <p>Shipped with <strong>{o.carrier && CARRIERS[o.carrier] ? CARRIERS[o.carrier].name : '—'}</strong> · {link ? <a href={link} target="_blank" rel="noopener">{o.tracking}</a> : o.tracking}</p>
+              <form method="post" action={`/admin/orders/${id}/delivered`} class="form tight">
+                <button class="btn btn-primary" type="submit">Mark delivered and email customer</button>
+              </form>
+            </div>
+          ) : null}
+          {o.status === 'delivered' ? <p>Done. Delivered {o.delivered_at}.</p> : null}
+          {o.status === 'cancelled' ? <p>This order was cancelled. Refund it in your Stripe dashboard if you haven't yet.</p> : null}
+          {o.supplier_ref ? <p class="small muted">Supplier order #: {o.supplier_ref}</p> : null}
+          {steps.includes('cancelled') ? (
+            <form method="post" action={`/admin/orders/${id}/cancelled`} class="cancel-form">
+              <label class="check"><input type="checkbox" name="confirm" value="yes" required /> Yes, cancel this order (refund separately in Stripe)</label>
+              <button class="btn" type="submit">Cancel order</button>
+            </form>
+          ) : null}
+        </section>
+      </div>
+
+      <h2 class="sub-h">Supplier order{bySupplier.size > 1 ? 's' : ''} (blind ship to the customer)</h2>
+      {[...bySupplier.entries()].map(([supplier, list], idx) => {
+        const text = supplierOrderText(o, list, supplier, c.env.BRAND);
+        return (
+          <section class="panel supplier-block">
+            <div class="supplier-head">
+              <h3>{supplier}{supplier === 'UNASSIGNED' || supplier === 'SAMPLE' ? <span class="warn-tag">Set a real supplier on these products</span> : null}</h3>
+              <button type="button" class="btn btn-dark" data-copy={`supplier-${idx}`}>Copy order</button>
+            </div>
+            <table class="data">
+              <thead><tr><th scope="col">Qty</th><th scope="col">Supplier part #</th><th scope="col">Our SKU</th><th scope="col">Description</th></tr></thead>
+              <tbody>{list.map((i) => <tr><td>{i.qty}</td><td><strong>{i.supplier_sku || i.mpn || '—'}</strong></td><td>{i.sku}</td><td>{i.name}</td></tr>)}</tbody>
+            </table>
+            <label class="sr-only" for={`supplier-${idx}`}>Supplier order text</label>
+            <textarea id={`supplier-${idx}`} class="copy-box" readonly rows={12}>{text}</textarea>
+          </section>
+        );
+      })}
+
+      <h2 class="sub-h">Emails for this order</h2>
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th scope="col">Email</th><th scope="col">To</th><th scope="col">Status</th><th scope="col">When</th><th scope="col"></th></tr></thead>
+          <tbody>
+            {emails.length ? emails.map((e) => (
+              <tr>
+                <td>{e.kind.replace(/_/g, ' ')}</td>
+                <td>{e.to_email}</td>
+                <td><span class={`status-pill em-${e.status}`}>{e.status.replace('_', ' ')}</span>{e.error ? <div class="small muted">{e.error}</div> : null}</td>
+                <td>{e.sent_at ?? e.created_at}</td>
+                <td>{e.status !== 'sent' ? <form method="post" action={`/admin/emails/${e.id}/send`}><input type="hidden" name="back" value={`/admin/orders/${id}`} /><button class="btn" type="submit">Send again</button></form> : null}</td>
+              </tr>
+            )) : <tr><td colspan={5}>No emails yet</td></tr>}
+          </tbody>
+        </table>
       </div>
     </div>,
   );
 });
 
-app.post('/admin/orders/:id', async (c) => {
+// One endpoint per step, so a stale page can never move an order backwards.
+app.post('/admin/orders/:id/:to', async (c) => {
   const id = Number(c.req.param('id'));
+  const step = c.req.param('to');
+  const to = step === 'ordered' ? 'ordered_from_supplier' : step;
+  const back = (m: string, bad = false) => c.redirect(`/admin/orders/${id}?${bad ? 'err' : 'msg'}=${encodeURIComponent(m)}`, 303);
+  const data = Number.isInteger(id) ? await loadOrder(c.env.DB, id) : null;
+  if (!data) return c.notFound();
+  const { o } = data;
+  if (!canMove(o.status, to)) return back(`Can't change "${STATUS_LABEL[o.status as keyof typeof STATUS_LABEL] ?? o.status}" to "${to}".`, true);
   const f = await c.req.parseBody();
-  const status = String(f.status ?? '');
-  if (!['pending', 'paid', 'ordered_from_supplier', 'shipped', 'cancelled'].includes(status)) return c.text('Bad status', 400);
-  await c.env.DB.prepare('UPDATE orders SET status = ?1, tracking = ?2 WHERE id = ?3').bind(status, String(f.tracking ?? '').slice(0, 120) || null, id).run();
-  return c.redirect(`/admin/orders/${id}`, 303);
+  let res: D1Result;
+  if (to === 'ordered_from_supplier') {
+    res = await c.env.DB.prepare("UPDATE orders SET status = 'ordered_from_supplier', supplier_ref = ?1, ordered_at = datetime('now') WHERE id = ?2 AND status = 'paid'")
+      .bind(String(f.supplier_ref ?? '').trim().slice(0, 80) || null, id).run();
+  } else if (to === 'shipped') {
+    const carrier = String(f.carrier ?? '');
+    const tracking = String(f.tracking ?? '').trim().toUpperCase();
+    if (!CARRIERS[carrier]) return back('Choose a carrier.', true);
+    if (!/^[A-Z0-9 -]{6,60}$/.test(tracking)) return back('Tracking number looks wrong: use 6-60 letters, numbers, spaces or dashes.', true);
+    res = await c.env.DB.prepare("UPDATE orders SET status = 'shipped', carrier = ?1, tracking = ?2, shipped_at = datetime('now') WHERE id = ?3 AND status = 'ordered_from_supplier'")
+      .bind(carrier, tracking, id).run();
+  } else if (to === 'delivered') {
+    res = await c.env.DB.prepare("UPDATE orders SET status = 'delivered', delivered_at = datetime('now') WHERE id = ?1 AND status = 'shipped'").bind(id).run();
+  } else if (to === 'cancelled') {
+    if (f.confirm !== 'yes') return back('Tick the box to confirm cancelling.', true);
+    res = await c.env.DB.prepare("UPDATE orders SET status = 'cancelled', cancelled_at = datetime('now') WHERE id = ?1 AND status IN ('pending','paid','ordered_from_supplier')").bind(id).run();
+  } else {
+    return back('Unknown step.', true);
+  }
+  if (!res.meta.changes) return back('The order changed in the meantime. Please check it and try again.', true);
+  const fresh = await loadOrder(c.env.DB, id);
+  const emailKind = { shipped: 'order_shipped', delivered: 'order_delivered', cancelled: o.status === 'pending' ? '' : 'order_cancelled' }[to as 'shipped'];
+  if (fresh && emailKind) await notify(c.env, c.env.DB, emailKind, fresh.o, fresh.items);
+  const sent = emailKind ? await c.env.DB.prepare('SELECT status FROM email_outbox WHERE order_id = ?1 AND kind = ?2').bind(id, emailKind).first<{ status: string }>() : null;
+  const emailNote = !emailKind ? '' : sent?.status === 'sent' ? ' Customer emailed.' : ' Email NOT sent yet (see Emails below).';
+  return back(`Saved.${emailNote}`);
+});
+
+// ---------- Email outbox ----------
+app.get('/admin/emails', async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT id, order_id, kind, to_email, subject, status, error, attempts, created_at, sent_at FROM email_outbox ORDER BY id DESC LIMIT 100').all<any>();
+  const configured = Boolean(c.env.RESEND_API_KEY && c.env.EMAIL_FROM);
+  return page(
+    c,
+    'Email outbox',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Email outbox</h1>
+      {configured ? <p class="flash ok">Email sending is set up (from {c.env.EMAIL_FROM}).</p> : <p class="flash bad">Email sending is not set up yet. Emails are saved here and can be sent once RESEND_API_KEY and EMAIL_FROM are added.</p>}
+      {!c.env.OWNER_EMAIL ? <p class="notice">Add an OWNER_EMAIL variable in Cloudflare to get a "new order" alert for every paid order.</p> : null}
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">To</th><th scope="col">Status</th><th scope="col">Tries</th><th scope="col">When</th><th scope="col"></th></tr></thead>
+          <tbody>
+            {results.length ? results.map((e) => (
+              <tr>
+                <td>{e.order_id ? <a href={`/admin/orders/${e.order_id}`}>{orderNo(e.order_id)}</a> : ''}</td>
+                <td>{e.subject}</td>
+                <td>{e.to_email}</td>
+                <td><span class={`status-pill em-${e.status}`}>{e.status.replace('_', ' ')}</span>{e.error ? <div class="small muted">{e.error}</div> : null}</td>
+                <td>{e.attempts}</td>
+                <td>{e.sent_at ?? e.created_at}</td>
+                <td>{e.status !== 'sent' ? <form method="post" action={`/admin/emails/${e.id}/send`}><button class="btn" type="submit">Send again</button></form> : null}</td>
+              </tr>
+            )) : <tr><td colspan={7}>No emails yet</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>,
+  );
+});
+
+app.post('/admin/emails/:id/send', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isInteger(id)) await sendOutbox(c.env, c.env.DB, id);
+  const f = await c.req.parseBody();
+  const back = typeof f.back === 'string' && /^\/admin\/orders\/\d+$/.test(f.back) ? f.back : '/admin/emails';
+  return c.redirect(back, 303);
 });
 
 app.get('/admin', (c) => c.redirect('/admin/', 301));

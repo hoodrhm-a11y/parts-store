@@ -14,6 +14,23 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  // Copy buttons (admin supplier orders).
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const box = document.getElementById(btn.dataset.copy);
+      if (!box) return;
+      const label = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(box.value);
+      } catch (e) {
+        box.select();
+        document.execCommand('copy');
+      }
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = label; }, 1800);
+    });
+  });
+
   // Quantity steppers.
   document.querySelectorAll('[data-step]').forEach((btn) => {
     btn.addEventListener('click', () => {

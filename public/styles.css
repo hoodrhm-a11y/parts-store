@@ -422,3 +422,31 @@ body { --eq-fill: var(--accent-soft); }
 .inline-search { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
 .inline-search input { flex: 1 1 260px; min-height: 48px; padding: 0 14px; border: 2px solid var(--line); border-radius: 12px; font: inherit; }
 .inline-search input:focus { border-color: var(--accent); outline: none; }
+
+/* Admin: orders and fulfilment */
+.order-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.order-head h1 { margin: 0; }
+.status-pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 700; background: #eef1f5; color: #2a3442; white-space: nowrap; }
+.st-paid { background: #fff1d6; color: #7a4b00; }
+.st-ordered_from_supplier { background: #e6f0fd; color: #124c99; }
+.st-shipped { background: #e7f6ee; color: #136a33; }
+.st-delivered { background: #d8f3e3; color: #0e5a2b; }
+.st-cancelled { background: #fde8eb; color: #9b1c2e; }
+.em-sent { background: #e7f6ee; color: #136a33; }
+.em-failed { background: #fde8eb; color: #9b1c2e; }
+.em-not_configured, .em-queued { background: #fff1d6; color: #7a4b00; }
+.flash { padding: 12px 16px; border-radius: 12px; font-weight: 600; }
+.flash.ok { background: #e7f6ee; color: #0e5a2b; }
+.flash.bad { background: #fde8eb; color: #9b1c2e; }
+.timeline { list-style: none; padding: 0; margin: 20px 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+.timeline li { background: #fff; border-radius: 12px; box-shadow: var(--shadow); padding: 12px 14px; border-top: 4px solid var(--line); display: flex; flex-direction: column; font-size: 14px; }
+.timeline li.done { border-top-color: #22a14c; }
+.timeline span { color: var(--muted); font-size: 13px; }
+.form.tight { padding: 0; margin-top: 8px; }
+.cancel-form { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.sub-h { margin: 32px 0 12px; font-size: 22px; }
+.supplier-block { margin-bottom: 18px; }
+.supplier-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+.supplier-head h3 { margin: 0; font-size: 18px; text-transform: none; color: var(--ink); letter-spacing: 0; }
+.warn-tag { margin-left: 10px; font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: #fff1d6; color: #7a4b00; }
+.copy-box { width: 100%; margin-top: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); resize: vertical; }
