@@ -30,6 +30,7 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
             <nav class="mobile-nav" aria-label="Mobile">
               {Object.entries(DEPARTMENTS).map(([k, d]) => <a href={`/d/${k}`}>{d.name}</a>)}
               <a href="/pages/trade">Contractors</a>
+              <a href="/find">AI part finder</a>
               <a href="/request">Can't find a part?</a>
               <a href="/pages/contact">Contact</a>
             </nav>
@@ -64,7 +65,7 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
               <a href={`/d/${k}`} class={props.active === k ? 'active' : ''} aria-current={props.active === k ? 'page' : undefined}>{d.name}</a>
             ))}
             <a href="/pages/trade">Contractors</a>
-            <a href="/request" class="nav-accent">Can't find a part?</a>
+            <a href="/find" class="nav-accent">AI part finder</a>
           </div>
         </nav>
       </header>

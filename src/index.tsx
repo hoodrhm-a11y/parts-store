@@ -8,6 +8,8 @@ import { readCart, writeCart, cartCount, clampQty, type Cart } from './cart';
 import { stripePost, verifyStripeSignature } from './stripe';
 import { ContentPage, PAGES } from './pages';
 import { PartIcon, DEPT_TINT, Ui } from './icons';
+import { diagnose, readLabel, labelQuery } from './ai';
+import { EQUIPMENT, EquipmentArt } from './equipment';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -114,6 +116,11 @@ app.get('/', async (c) => {
               <input id="q" name="q" type="search" required placeholder={tabs[0].ph} autocomplete="off" />
               <button class="btn btn-primary btn-lg" type="submit">Find part</button>
             </form>
+            <div class="ai-entry">
+              <a href="/find"><Ui.chat /> Describe the problem</a>
+              <a href="/find#photo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg> Snap the label</a>
+              <span class="ai-new">New · AI</span>
+            </div>
             <div class="popular">
               <span>Popular:</span>
               {popular.map((p) => <a href={`/search?q=${encodeURIComponent(p)}`}>{p}</a>)}
@@ -127,6 +134,18 @@ app.get('/', async (c) => {
           <div class="trust-item"><span class="trust-ic"><Ui.truck /></span><div><strong>Free over $99</strong><span>Fast tracked delivery</span></div></div>
           <div class="trust-item"><span class="trust-ic"><Ui.shield /></span><div><strong>Fit guarantee</strong><span>Wrong part? We swap it</span></div></div>
           <div class="trust-item"><span class="trust-ic"><Ui.chat /></span><div><strong>Parts experts</strong><span>We'll find it for you</span></div></div>
+        </div>
+      </section>
+
+      <section class="wrap section">
+        <div class="section-head"><h2>Shop by equipment</h2><a href="/find">Not sure? Ask our AI →</a></div>
+        <div class="eq-grid">
+          {Object.entries(EQUIPMENT).map(([slug, e]) => (
+            <a class="eq-tile" href={`/e/${slug}`}>
+              <span class="eq-art"><EquipmentArt slug={slug} size={84} /></span>
+              <span class="eq-name">{e.name}</span>
+            </a>
+          ))}
         </div>
       </section>
 
@@ -301,6 +320,41 @@ app.get('/d/:dept', async (c) => {
       </div>
     </div>,
     { active: key },
+  );
+});
+
+// ---------- Shop by equipment ----------
+app.get('/e/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const e = EQUIPMENT[slug];
+  if (!e) return c.notFound();
+  const ph = e.categories.map((_, i) => `?${i + 1}`).join(',');
+  const { results } = await c.env.DB.prepare(`SELECT * FROM products WHERE active = 1 AND category IN (${ph}) ORDER BY category, price_cents`).bind(...e.categories).all<Product>();
+  const dept = DEPARTMENTS[e.dept];
+  return page(
+    c,
+    `${e.name} parts`,
+    <div class="wrap section">
+      <nav class="crumbs" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href={`/d/${e.dept}`}>{dept?.name}</a><span>/</span>{e.name}</nav>
+      <div class="eq-hero">
+        <span class="eq-art eq-art-lg"><EquipmentArt slug={slug} size={120} /></span>
+        <div>
+          <h1>{e.name} parts</h1>
+          <p class="muted">The parts that fail most often on a {e.name.toLowerCase()}. Search your model number for an exact match.</p>
+          <form class="inline-search" action="/search" method="get" role="search">
+            <input type="hidden" name="d" value={e.dept} />
+            <label for="eq-q" class="sr-only">Model or part number</label>
+            <input id="eq-q" name="q" placeholder={`Your ${e.name.toLowerCase()} model or part number`} required />
+            <button class="btn btn-primary" type="submit">Search</button>
+          </form>
+        </div>
+      </div>
+      <div class="chip-row">{e.categories.map((cat) => <a class="chip" href={`/d/${e.dept}?cat=${encodeURIComponent(cat)}`}>{cat}</a>)}</div>
+      <SampleNotice />
+      <div class="grid grid-4">{results.map((p) => <ProductCard p={p} />)}</div>
+      <div class="empty-box" style="margin-top:28px"><h2>Something else is wrong with your {e.name.toLowerCase()}?</h2><p>Describe the problem and our AI suggests the likely parts.</p><a class="btn btn-primary" href="/find">Open the AI part finder</a></div>
+    </div>,
+    { active: e.dept },
   );
 });
 
@@ -612,6 +666,173 @@ app.post('/webhooks/stripe', async (c) => {
       .run();
   }
   return c.json({ received: true });
+});
+
+// ---------- AI part finder + photo label reader ----------
+const AI_LIMIT_PER_HOUR = 12;
+
+async function clientHash(c: Context<{ Bindings: Env }>) {
+  const ip = c.req.header('cf-connecting-ip') ?? 'local';
+  const day = new Date().toISOString().slice(0, 10);
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${ip}|${day}`));
+  return [...new Uint8Array(buf)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function overAiLimit(c: Context<{ Bindings: Env }>, hash: string) {
+  const row = await c.env.DB.prepare("SELECT COUNT(*) n FROM ai_log WHERE client_hash = ?1 AND created_at > datetime('now','-1 hour')").bind(hash).first<{ n: number }>();
+  return (row?.n ?? 0) >= AI_LIMIT_PER_HOUR;
+}
+
+async function productsFor(db: D1Database, category: string, search: string) {
+  const hits = (await searchProducts(db, search)).filter((p) => p.category.toLowerCase() === category.toLowerCase());
+  if (hits.length) return hits.slice(0, 3);
+  const { results } = await db.prepare('SELECT * FROM products WHERE active = 1 AND category = ?1 ORDER BY price_cents LIMIT 3').bind(category).all<Product>();
+  return results;
+}
+
+const FinderForms = (props: { problem?: string; model?: string }) => (
+  <div class="finder-grid">
+    <form class="finder-card" method="post" action="/find">
+      <div class="finder-head"><span class="finder-ic"><Ui.chat /></span><div><h2>Describe the problem</h2><p class="muted">Our AI suggests the parts that usually fix it.</p></div></div>
+      <label for="problem">What's happening?</label>
+      <textarea id="problem" name="problem" rows={4} required maxlength={600} placeholder="e.g. My outdoor AC unit hums but the fan won't spin">{props.problem ?? ''}</textarea>
+      <label for="model">Equipment model number <span class="muted">(optional)</span></label>
+      <input id="model" name="model" maxlength={60} value={props.model ?? ''} placeholder="e.g. GSX140361" />
+      <button class="btn btn-primary btn-lg" type="submit">Find my parts</button>
+    </form>
+    <form class="finder-card" method="post" action="/find/photo" enctype="multipart/form-data">
+      <div class="finder-head"><span class="finder-ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg></span><div><h2>Snap the label</h2><p class="muted">Photo of the sticker on your old part. We read it and match it.</p></div></div>
+      <label class="dropzone" for="photo">
+        <strong>Take or upload a photo</strong>
+        <span class="muted small">JPG or PNG, up to 5 MB. Get close so the numbers are sharp.</span>
+        <input id="photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" required />
+      </label>
+      <p class="small muted">Your photo is only used to read the label. We don't store it.</p>
+      <button class="btn btn-dark btn-lg" type="submit">Read my label</button>
+    </form>
+  </div>
+);
+
+app.get('/find', (c) =>
+  page(
+    c,
+    'AI part finder',
+    <div class="wrap section">
+      <div class="page-head center-head">
+        <p class="eyebrow dark">AI part finder</p>
+        <h1>Not sure which part you need?</h1>
+        <p class="muted">Describe the problem or snap the label. We'll point you to the right part.</p>
+      </div>
+      <FinderForms />
+    </div>,
+    { description: 'Describe your HVAC, appliance or auto problem, or upload a photo of the part label, and get the matching replacement parts.' },
+  ),
+);
+
+app.post('/find', async (c) => {
+  const f = await c.req.parseBody();
+  const problem = String(f.problem ?? '').trim().slice(0, 600);
+  const model = String(f.model ?? '').trim().slice(0, 60);
+  if (problem.length < 5) return c.redirect('/find', 303);
+  const hash = await clientHash(c);
+  if (await overAiLimit(c, hash)) return page(c, 'Slow down', <div class="wrap section narrow"><div class="empty-box"><h1>Too many requests</h1><p>Please try again in an hour, or <a href="/request">send us your part number</a>.</p></div></div>);
+  const { results: cats } = await c.env.DB.prepare('SELECT DISTINCT category FROM products WHERE active = 1').all<{ category: string }>();
+  let dx = null;
+  try {
+    dx = await diagnose(c.env, problem, model, cats.map((x) => x.category));
+  } catch (e) {
+    console.error('diagnose failed', e);
+  }
+  const groups = dx ? await Promise.all(dx.parts.map(async (p) => ({ ...p, products: await productsFor(c.env.DB, p.category, p.search) }))) : [];
+  c.executionCtx.waitUntil(
+    c.env.DB.prepare('INSERT INTO ai_log (kind, input, output, matched, client_hash) VALUES (?1, ?2, ?3, ?4, ?5)')
+      .bind('diagnose', `${problem} | model: ${model}`, JSON.stringify(dx), groups.reduce((a, g) => a + g.products.length, 0), hash)
+      .run(),
+  );
+  return page(
+    c,
+    'Suggested parts',
+    <div class="wrap section">
+      <p><a href="/find">← New search</a></p>
+      <div class="ai-answer">
+        <span class="ai-badge">AI suggestion</span>
+        <h1>{dx?.summary ?? "We couldn't work that out automatically."}</h1>
+        <p class="muted small">You said: “{problem}”{model ? ` · Model ${model}` : ''}</p>
+        {dx?.safety ? <p class="safety"><Ui.shield /> {dx.safety}</p> : null}
+        {dx?.ask ? <p class="ask">{dx.ask}</p> : null}
+      </div>
+      {groups.map((g, i) => (
+        <section class="dx-group">
+          <div class="dx-head"><span class="step-n">{i + 1}</span><div><h2>{g.category}</h2><p class="muted">{g.why}</p></div></div>
+          {g.products.length ? <div class="grid grid-3">{g.products.map((p) => <ProductCard p={p} />)}</div> : <p class="muted">We don't list this part yet. <a href={`/request?part=${encodeURIComponent(g.category + ' ' + model)}`}>Ask us to find it</a>.</p>}
+        </section>
+      ))}
+      <div class="empty-box">
+        <h2>Want a human to confirm?</h2>
+        <p>Send us your model number and we'll check the exact part for you.</p>
+        <a class="btn btn-primary" href={`/request?part=${encodeURIComponent(model || problem.slice(0, 80))}`}>Ask a parts expert</a>
+      </div>
+      <p class="small muted center">AI suggestions can be wrong. Always compare the specs on your old part before ordering.</p>
+    </div>,
+  );
+});
+
+app.post('/find/photo', async (c) => {
+  const f = await c.req.parseBody();
+  const file = f.photo;
+  if (!(file instanceof File) || !file.size) return c.redirect('/find', 303);
+  if (file.size > 5 * 1024 * 1024 || !/^image\/(jpeg|png|webp)$/.test(file.type)) {
+    return page(c, 'Photo not accepted', <div class="wrap section narrow"><div class="empty-box"><h1>That photo didn't work</h1><p>Use a JPG, PNG or WebP under 5 MB.</p><a class="btn btn-primary" href="/find">Try again</a></div></div>);
+  }
+  const hash = await clientHash(c);
+  if (await overAiLimit(c, hash)) return page(c, 'Slow down', <div class="wrap section narrow"><div class="empty-box"><h1>Too many requests</h1><p>Please try again in an hour.</p></div></div>);
+  let label = null;
+  try {
+    label = await readLabel(c.env, new Uint8Array(await file.arrayBuffer()));
+  } catch (e) {
+    console.error('label read failed', e);
+  }
+  const q = label ? labelQuery(label) : '';
+  const results = q ? await searchProducts(c.env.DB, q) : [];
+  c.executionCtx.waitUntil(
+    c.env.DB.prepare('INSERT INTO ai_log (kind, input, output, matched, client_hash) VALUES (?1, ?2, ?3, ?4, ?5)')
+      .bind('label', q, JSON.stringify(label), results.length, hash)
+      .run(),
+  );
+  const specs = Object.entries(label?.specs ?? {});
+  return page(
+    c,
+    'Label results',
+    <div class="wrap section">
+      <p><a href="/find">← Try another photo</a></p>
+      <div class="ai-answer">
+        <span class="ai-badge">We read your label</span>
+        {label && (label.part_number || specs.length) ? (
+          <>
+            <h1>{[label.brand, label.part_type].filter(Boolean).join(' ') || 'Part found'}</h1>
+            <table class="specs read-table">
+              <tbody>
+                {label.part_number ? <tr><th scope="row">Part number</th><td>{label.part_number}</td></tr> : null}
+                {specs.map(([k, v]) => <tr><th scope="row">{k}</th><td>{v}</td></tr>)}
+              </tbody>
+            </table>
+            {label.confidence === 'low' ? <p class="ask">The photo was hard to read. Please check these numbers against your label.</p> : null}
+          </>
+        ) : (
+          <><h1>We couldn't read that label.</h1><p class="muted">Try a closer, sharper photo in good light, or type the part number instead.</p></>
+        )}
+      </div>
+      {results.length ? (
+        <section class="dx-group"><h2>Matching parts</h2><div class="grid grid-3">{results.slice(0, 6).map((p) => <ProductCard p={p} />)}</div></section>
+      ) : (
+        <div class="empty-box">
+          <h2>No exact match in our catalog yet</h2>
+          <p>We'll find it for you.</p>
+          <a class="btn btn-primary" href={`/request?part=${encodeURIComponent(q || 'part from photo')}`}>Request this part</a>
+        </div>
+      )}
+    </div>,
+  );
 });
 
 // ---------- "Can't find your part?" ----------

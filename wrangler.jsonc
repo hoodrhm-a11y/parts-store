@@ -4,6 +4,7 @@
   "main": "src/index.tsx",
   "compatibility_date": "2026-11-01",
   "assets": { "directory": "./public" },
+  "ai": { "binding": "AI" },
   "d1_databases": [
     { "binding": "DB", "database_name": "parts-store", "database_id": "fe4aedcf-449c-45b7-a277-5017c2afdc08", "migrations_dir": "migrations" }
   ],

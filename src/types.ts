@@ -1,5 +1,9 @@
 export type Env = {
   DB: D1Database;
+  AI: Ai;
+  AI_TEXT_MODEL?: string;
+  AI_VISION_MODEL?: string;
+  AI_MOCK?: string;
   ASSETS: Fetcher;
   BRAND: string;
   THEME?: string;
