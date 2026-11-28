@@ -13,7 +13,7 @@ export const PAGES: Record<string, Pg> = {
   contact: {
     title: 'Contact',
     sections: [
-      { p: ['Email: [sales@YOURDOMAIN.ca]', 'Phone: [PHONE NUMBER]', 'Address: [BUSINESS ADDRESS], Canada'] },
+      { p: ['Email: support@kpxsupply.ca', 'We reply within one business day.'] },
       { h: 'Need a part?', p: ['Use the "Can\'t find a part?" form and we will reply by email.'] },
     ],
   },

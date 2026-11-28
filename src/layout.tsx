@@ -118,7 +118,6 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
           <div>
             <div class="footer-brand"><HexMark dark /><BrandName brand={props.brand} /></div>
             <p>HVAC, appliance and auto parts, shipped from Canada.</p>
-            <p class="muted-light">[BUSINESS ADDRESS] · GST/HST [NUMBER]</p>
           </div>
           <div>
             <h2>Shop</h2>
