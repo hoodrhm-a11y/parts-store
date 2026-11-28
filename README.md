@@ -65,3 +65,17 @@ Every email is saved in `/admin/emails`; failed ones can be sent again.
    - Variable `OWNER_EMAIL` (where new-order alerts go)
    - Variable `SUPPORT_EMAIL` (customers' replies go here)
 Until then, emails are kept in the outbox as "not configured" and can be sent later.
+
+## Products: CSV import / export (`/admin/products`)
+1. Download the template (or export your current catalog), fill it in Excel or Google Sheets, save as CSV.
+2. Upload: you get a **preview** first (new / updated / rows with problems / low-margin rows). Nothing changes yet.
+3. Confirm. Rows with problems are only skipped if you tick the box; fix them and upload again.
+- Same `sku` = update, new `sku` = new product. Max 5,000 rows / 3 MB per file.
+- `cost` is your supplier cost (private); it powers profit in the daily summary.
+- `specs` format: `HP=1/4; Voltage=208-230V; RPM=1075`
+- Imported products are real (not samples). "Hide sample products" removes the demo catalog from the site.
+
+## Daily summary email
+Every morning (11:30 UTC = 6:30 am Toronto in winter, 7:30 am in summer) the owner gets yesterday's
+orders, sales, profit on parts, orders waiting, late supplier orders, part requests and searches with
+no results. Preview it and "Send it to me now" at `/admin/summary`. Needs `OWNER_EMAIL` and email sending set up.

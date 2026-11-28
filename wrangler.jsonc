@@ -7,6 +7,8 @@
   "ai": { "binding": "AI" },
   // Keep variables added in the Cloudflare dashboard (OWNER_EMAIL, EMAIL_FROM, SUPPORT_EMAIL) on every deploy.
   "keep_vars": true,
+  // Daily summary email: 11:30 UTC = 6:30 am Toronto in winter, 7:30 am in summer.
+  "triggers": { "crons": ["30 11 * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "parts-store", "database_id": "fe4aedcf-449c-45b7-a277-5017c2afdc08", "migrations_dir": "migrations" }
   ],

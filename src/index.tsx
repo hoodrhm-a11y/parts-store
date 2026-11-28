@@ -10,6 +10,9 @@ import { ContentPage, PAGES } from './pages';
 import { PartIcon, DEPT_TINT, Ui } from './icons';
 import { diagnose, readLabel, labelQuery } from './ai';
 import { EQUIPMENT, EquipmentArt } from './equipment';
+import { COLUMNS, COLUMN_HELP, MAX_ROWS, exportRows, reindexAll, upsertProducts, validateRows } from './catalog';
+import { parseCsv, toCsv } from './csv';
+import { buildSummary, sendDailySummary, summaryEmail } from './summary';
 import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -584,8 +587,8 @@ app.post('/checkout', async (c) => {
   if (!order) return c.text('Could not create order', 500);
   await c.env.DB.batch(
     lines.map((l) =>
-      c.env.DB.prepare('INSERT INTO order_items (order_id, product_id, sku, name, qty, price_cents, supplier) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)').bind(
-        order.id, l.p.id, l.p.sku, l.p.name, l.qty, l.p.price_cents, l.p.supplier,
+      c.env.DB.prepare('INSERT INTO order_items (order_id, product_id, sku, name, qty, price_cents, supplier, cost_cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)').bind(
+        order.id, l.p.id, l.p.sku, l.p.name, l.qty, l.p.price_cents, l.p.supplier, (l.p as any).cost_cents ?? null,
       ),
     ),
   );
@@ -944,7 +947,7 @@ app.get('/admin/', async (c) => {
     'Admin',
     <div class="wrap section">
       <h1>Store dashboard</h1>
-      <p><a href="/admin/emails">Email outbox →</a></p>
+      <nav class="admin-nav" aria-label="Admin"><a href="/admin/products">Products &amp; CSV import</a><a href="/admin/summary">Daily summary</a><a href="/admin/emails">Email outbox</a></nav>
       <h2>Needs action</h2>
       <T
         head={['Order', 'Paid', 'Status', 'Customer', 'Prov.', 'Total', '']}
@@ -1159,6 +1162,217 @@ app.post('/admin/orders/:id/:to', async (c) => {
   return back(`Saved.${emailNote}`);
 });
 
+// ---------- Products: CSV import / export ----------
+const MAX_CSV_BYTES = 3 * 1024 * 1024;
+
+app.get('/admin/products', async (c) => {
+  const db = c.env.DB;
+  const [counts, samples, noCost, recent] = await Promise.all([
+    db.prepare('SELECT department, COUNT(*) n, SUM(active) live FROM products GROUP BY department').all<any>(),
+    db.prepare('SELECT COUNT(*) n FROM products WHERE is_sample = 1 AND active = 1').first<{ n: number }>(),
+    db.prepare('SELECT COUNT(*) n FROM products WHERE active = 1 AND cost_cents IS NULL AND is_sample = 0').first<{ n: number }>(),
+    db.prepare('SELECT sku, name, price_cents, cost_cents, supplier, active, updated_at FROM products WHERE is_sample = 0 ORDER BY updated_at DESC LIMIT 20').all<any>(),
+  ]);
+  const msg = c.req.query('msg');
+  return page(
+    c,
+    'Products',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Products</h1>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      <div class="detail-grid">
+        <section class="panel">
+          <h2>Import from a spreadsheet (CSV)</h2>
+          <ol class="howto">
+            <li><a href="/admin/products/template.csv">Download the template</a> (or <a href="/admin/products/export.csv">export your current products</a> to edit them).</li>
+            <li>Fill it in with Excel or Google Sheets, then save as <strong>CSV</strong>.</li>
+            <li>Upload it below. You'll see a <strong>preview with any problems first</strong>. Nothing changes until you confirm.</li>
+          </ol>
+          <form method="post" action="/admin/products/import" enctype="multipart/form-data" class="form tight">
+            <label>CSV file <input type="file" name="file" accept=".csv,text/csv" required /></label>
+            <button class="btn btn-primary" type="submit">Check file</button>
+          </form>
+          <p class="small muted">Same SKU = update that product. New SKU = new product. Max {MAX_ROWS.toLocaleString()} rows and 3 MB per file.</p>
+        </section>
+        <section class="panel">
+          <h2>Catalog</h2>
+          <table class="specs"><tbody>
+            {counts.results.map((r) => <tr><th scope="row">{DEPARTMENTS[r.department]?.name ?? r.department}</th><td>{r.live} live / {r.n} total</td></tr>)}
+          </tbody></table>
+          {noCost?.n ? <p class="notice">{noCost.n} live product(s) have no supplier cost, so their profit can't be calculated.</p> : null}
+          {samples?.n ? (
+            <form method="post" action="/admin/products/hide-samples" class="cancel-form">
+              <p>{samples.n} sample products are still showing on the site.</p>
+              <label class="check"><input type="checkbox" name="confirm" value="yes" required /> Yes, hide all sample products</label>
+              <button class="btn" type="submit">Hide sample products</button>
+            </form>
+          ) : null}
+          <form method="post" action="/admin/products/reindex" class="cancel-form">
+            <button class="btn" type="submit">Rebuild search index</button>
+          </form>
+        </section>
+      </div>
+      <h2 class="sub-h">Recently imported or updated</h2>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th scope="col">SKU</th><th scope="col">Name</th><th scope="col">Price</th><th scope="col">Cost</th><th scope="col">Margin</th><th scope="col">Supplier</th><th scope="col">Live</th><th scope="col">Updated</th></tr></thead>
+        <tbody>{recent.results.length ? recent.results.map((p) => (
+          <tr><td>{p.sku}</td><td>{p.name}</td><td>{money(p.price_cents)}</td><td>{p.cost_cents == null ? '—' : money(p.cost_cents)}</td>
+            <td>{p.cost_cents == null ? '—' : `${Math.round(((p.price_cents - p.cost_cents) / p.price_cents) * 100)}%`}</td><td>{p.supplier ?? '—'}</td><td>{p.active ? 'yes' : 'no'}</td><td>{p.updated_at}</td></tr>
+        )) : <tr><td colspan={8}>No imported products yet</td></tr>}</tbody>
+      </table></div>
+      <h2 class="sub-h">Columns</h2>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th scope="col">Column</th><th scope="col">What to put</th></tr></thead>
+        <tbody>{COLUMNS.map((k) => <tr><td><code>{k}</code>{['sku', 'name', 'department', 'category', 'price'].includes(k) ? ' *' : ''}</td><td>{COLUMN_HELP[k]}</td></tr>)}</tbody>
+      </table></div>
+      <p class="small muted">* required</p>
+    </div>,
+  );
+});
+
+app.get('/admin/products/template.csv', (c) => {
+  const example = ['PN-10001', 'Dual run capacitor 45+5 uF 440/370V round', 'hvac', 'Run capacitor', '34.99', '12.40', 'Titan Pro', 'TRCFD455',
+    'Carrier P291-4554RS, Goodman CAP050450440RT', 'AC condensers using 45/5 uF', 'uF=45+5; Voltage=440/370V; Shape=Round', '', 'yes', 'in_stock', '1-3', 'Neuco', 'NEU-TRCFD455', '', 'yes'];
+  c.header('Content-Type', 'text/csv; charset=utf-8');
+  c.header('Content-Disposition', 'attachment; filename="products-template.csv"');
+  return c.body(toCsv([[...COLUMNS], example]));
+});
+
+app.get('/admin/products/export.csv', async (c) => {
+  c.header('Content-Type', 'text/csv; charset=utf-8');
+  c.header('Content-Disposition', `attachment; filename="products-${new Date().toISOString().slice(0, 10)}.csv"`);
+  return c.body(toCsv(await exportRows(c.env.DB)));
+});
+
+async function readCsvUpload(c: Context<{ Bindings: Env }>) {
+  const f = await c.req.parseBody();
+  let text = '';
+  if (f.file instanceof File) {
+    if (f.file.size > MAX_CSV_BYTES) return { error: 'File is larger than 3 MB. Split it into smaller files.' };
+    text = await f.file.text();
+  } else if (typeof f.csv === 'string') text = f.csv;
+  if (text.length > MAX_CSV_BYTES) return { error: 'File is larger than 3 MB.' };
+  if (!text.trim()) return { error: 'The file is empty.' };
+  try {
+    return { text, rows: parseCsv(text), form: f };
+  } catch (e) {
+    return { error: `Couldn't read the CSV: ${(e as Error).message}` };
+  }
+}
+
+app.post('/admin/products/import', async (c) => {
+  const up = await readCsvUpload(c);
+  const fail = (m: string) => page(c, 'Import problem', <div class="wrap section narrow"><p><a href="/admin/products">← Products</a></p><div class="flash bad">{m}</div></div>);
+  if ('error' in up) return fail(up.error!);
+  const { valid, errors, unknown } = validateRows(up.rows!);
+  const headerError = errors.find((e) => e.line === 1);
+  if (headerError) return fail(headerError.errors.join(' '));
+  const skus = valid.map((v) => v.sku);
+  const existing = new Set<string>();
+  for (let i = 0; i < skus.length; i += 90) {
+    const chunk = skus.slice(i, i + 90);
+    const { results } = await c.env.DB.prepare(`SELECT sku FROM products WHERE sku IN (${chunk.map((_, j) => `?${j + 1}`).join(',')})`).bind(...chunk).all<{ sku: string }>();
+    results.forEach((r) => existing.add(r.sku));
+  }
+  const lowMargin = valid.filter((v) => v.cost_cents != null && (v.price_cents - v.cost_cents) / v.price_cents < 0.15);
+  return page(
+    c,
+    'Check import',
+    <div class="wrap section">
+      <p><a href="/admin/products">← Products</a></p>
+      <h1>Check before importing</h1>
+      <ol class="timeline">
+        <li class="done"><strong>{valid.length - [...existing].length} new</strong><span>products to add</span></li>
+        <li class="done"><strong>{[...existing].length} updates</strong><span>existing SKUs to change</span></li>
+        <li class={errors.length ? '' : 'done'}><strong>{errors.length} with problems</strong><span>{errors.length ? 'will be skipped' : 'none'}</span></li>
+        <li class={lowMargin.length ? '' : 'done'}><strong>{lowMargin.length} low margin</strong><span>under 15% profit</span></li>
+      </ol>
+      {unknown.length ? <p class="notice">These columns aren't recognised and will be ignored: {unknown.join(', ')}</p> : null}
+      {errors.length ? (
+        <>
+          <h2 class="sub-h">Rows with problems (fix them in your file and upload again)</h2>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th scope="col">Line</th><th scope="col">SKU</th><th scope="col">Problem</th></tr></thead>
+            <tbody>{errors.slice(0, 200).map((e) => <tr><td>{e.line}</td><td>{e.sku}</td><td>{e.errors.join('; ')}</td></tr>)}</tbody>
+          </table></div>
+          {errors.length > 200 ? <p class="muted">…and {errors.length - 200} more.</p> : null}
+        </>
+      ) : null}
+      {lowMargin.length ? (
+        <>
+          <h2 class="sub-h">Low margin (check these prices)</h2>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th scope="col">SKU</th><th scope="col">Name</th><th scope="col">Price</th><th scope="col">Cost</th><th scope="col">Margin</th></tr></thead>
+            <tbody>{lowMargin.slice(0, 50).map((v) => <tr><td>{v.sku}</td><td>{v.name}</td><td>{money(v.price_cents)}</td><td>{money(v.cost_cents!)}</td><td>{Math.round(((v.price_cents - v.cost_cents!) / v.price_cents) * 100)}%</td></tr>)}</tbody>
+          </table></div>
+        </>
+      ) : null}
+      <h2 class="sub-h">Preview (first 15 rows)</h2>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th scope="col"></th><th scope="col">SKU</th><th scope="col">Name</th><th scope="col">Dept.</th><th scope="col">Category</th><th scope="col">Price</th><th scope="col">Cost</th><th scope="col">Supplier</th><th scope="col">Live</th></tr></thead>
+        <tbody>{valid.slice(0, 15).map((v) => <tr><td>{existing.has(v.sku) ? 'update' : 'new'}</td><td>{v.sku}</td><td>{v.name}</td><td>{v.department}</td><td>{v.category}</td><td>{money(v.price_cents)}</td><td>{v.cost_cents == null ? '—' : money(v.cost_cents)}</td><td>{v.supplier ?? '—'}</td><td>{v.active ? 'yes' : 'no'}</td></tr>)}</tbody>
+      </table></div>
+      {valid.length ? (
+        <form method="post" action="/admin/products/import/confirm" class="panel form tight confirm-box">
+          <textarea name="csv" hidden>{up.text}</textarea>
+          {errors.length ? <label class="check"><input type="checkbox" name="skip_errors" value="yes" required /> Import the {valid.length} good rows and skip the {errors.length} with problems</label> : null}
+          <button class="btn btn-primary btn-lg" type="submit">Import {valid.length} product{valid.length === 1 ? '' : 's'}</button>
+        </form>
+      ) : <p class="flash bad">No valid rows to import.</p>}
+    </div>,
+  );
+});
+
+app.post('/admin/products/import/confirm', async (c) => {
+  const up = await readCsvUpload(c);
+  if ('error' in up) return c.redirect(`/admin/products?msg=${encodeURIComponent(up.error!)}`, 303);
+  // Re-check everything on the server; never trust the preview page.
+  const { valid, errors } = validateRows(up.rows!);
+  if (errors.some((e) => e.line === 1)) return c.redirect(`/admin/products?msg=${encodeURIComponent('Import cancelled: the file header has problems.')}`, 303);
+  if (errors.length && up.form?.skip_errors !== 'yes') return c.redirect(`/admin/products?msg=${encodeURIComponent('Import cancelled: confirm skipping the rows with problems.')}`, 303);
+  const { added, updated } = await upsertProducts(c.env.DB, valid);
+  const indexed = await reindexAll(c.env.DB);
+  return c.redirect(`/admin/products?msg=${encodeURIComponent(`Imported: ${added} new, ${updated} updated${errors.length ? `, ${errors.length} skipped` : ''}. Search index rebuilt (${indexed} products).`)}`, 303);
+});
+
+app.post('/admin/products/hide-samples', async (c) => {
+  const f = await c.req.parseBody();
+  if (f.confirm !== 'yes') return c.redirect('/admin/products', 303);
+  const r = await c.env.DB.prepare('UPDATE products SET active = 0, updated_at = datetime(\'now\') WHERE is_sample = 1 AND active = 1').run();
+  return c.redirect(`/admin/products?msg=${encodeURIComponent(`${r.meta.changes} sample products hidden.`)}`, 303);
+});
+
+app.post('/admin/products/reindex', async (c) => {
+  const n = await reindexAll(c.env.DB);
+  return c.redirect(`/admin/products?msg=${encodeURIComponent(`Search index rebuilt (${n} products).`)}`, 303);
+});
+
+// ---------- Daily summary ----------
+app.get('/admin/summary', async (c) => {
+  const s = await buildSummary(c.env, 1);
+  const e = summaryEmail(c.env, s);
+  const msg = c.req.query('msg');
+  return page(
+    c,
+    'Daily summary',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Daily summary</h1>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      <p class="muted">Emailed to {c.env.OWNER_EMAIL || '(set OWNER_EMAIL in Cloudflare)'} every morning around 6:30–7:30 am Toronto time. This is yesterday's ({s.day}).</p>
+      <form method="post" action="/admin/summary/send" class="form tight"><button class="btn btn-primary" type="submit" disabled={!c.env.OWNER_EMAIL}>Send it to me now</button></form>
+      <iframe class="email-preview" title="Summary email preview" sandbox="" srcdoc={e.html}></iframe>
+    </div>,
+  );
+});
+
+app.post('/admin/summary/send', async (c) => {
+  const r = await sendDailySummary(c.env, true);
+  const m = r.status === 'queued' ? 'Summary queued. Check the email outbox for its status.' : `Not sent: ${'reason' in r ? r.reason : ''}`;
+  return c.redirect(`/admin/summary?msg=${encodeURIComponent(m)}`, 303);
+});
+
 // ---------- Email outbox ----------
 app.get('/admin/emails', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT id, order_id, kind, to_email, subject, status, error, attempts, created_at, sent_at FROM email_outbox ORDER BY id DESC LIMIT 100').all<any>();
@@ -1212,4 +1426,10 @@ app.notFound((c) =>
   ),
 );
 
-export default app;
+export default {
+  fetch: app.fetch,
+  // Runs on the schedule in wrangler.jsonc (every morning): emails the owner yesterday's summary.
+  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(sendDailySummary(env).then((r) => console.log('daily summary', JSON.stringify(r))));
+  },
+};
