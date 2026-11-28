@@ -7,7 +7,10 @@
     "deploy": "wrangler deploy",
     "db:local": "wrangler d1 execute parts-store --local --file=db/schema.sql && wrangler d1 execute parts-store --local --file=db/seed.sql",
     "db:remote": "wrangler d1 execute parts-store --remote --file=db/schema.sql && wrangler d1 execute parts-store --remote --file=db/seed.sql",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply parts-store --local",
+    "db:migrate:remote": "wrangler d1 migrations apply parts-store --remote",
+    "deploy:ci": "wrangler d1 migrations apply parts-store --remote && wrangler deploy"
   },
   "dependencies": {
     "hono": "^4.13.23"
