@@ -14,7 +14,7 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
       <link rel="stylesheet" href="/styles.css" />
       <script src="/app.js" defer></script>
     </head>
-    <body data-theme={props.theme ?? 'fire'}>
+    <body data-theme={props.theme ?? 'maple'}>
       <a class="skip" href="#main">Skip to content</a>
       <div class="strip">
         <div class="wrap strip-inner">
