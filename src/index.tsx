@@ -21,6 +21,18 @@ import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, no
 type AppEnv = { Bindings: Env; Variables: { customer: Customer | null } };
 const app = new Hono<AppEnv>();
 
+// One address only: www.<domain> and the old *.workers.dev address send visitors (and Google)
+// to SITE_URL with a permanent redirect. POSTs (e.g. Stripe webhooks) are never redirected.
+app.use('*', async (c, next) => {
+  const url = new URL(c.req.url);
+  const home = new URL(c.env.SITE_URL);
+  const m = c.req.method;
+  if ((m === 'GET' || m === 'HEAD') && url.host !== home.host && (url.host === `www.${home.host}` || url.host.endsWith('.workers.dev')) && !home.host.endsWith('.workers.dev')) {
+    return c.redirect(`${home.origin}${url.pathname}${url.search}`, 301);
+  }
+  await next();
+});
+
 // Who is signed in (if anyone). One small lookup, only when a session cookie is present.
 app.use('*', async (c, next) => {
   c.set('customer', await loadCustomer(c));

@@ -15,7 +15,7 @@
   "vars": {
     "BRAND": "KPX Supply",
     "THEME": "maple",
-    "SITE_URL": "https://parts-store.hoodrhm.workers.dev",
+    "SITE_URL": "https://kpxsupply.ca",
     "FREE_SHIPPING_MIN_CENTS": "9900",
     "FLAT_SHIPPING_CENTS": "1200",
     "STRIPE_AUTOMATIC_TAX": "false"
