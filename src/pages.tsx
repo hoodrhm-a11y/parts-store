@@ -53,13 +53,20 @@ export const PAGES: Record<string, Pg> = {
   },
 };
 
+/** Turns "/account" and email addresses in page text into links. */
+const linkify = (text: string) =>
+  text.split(/(\/account|[\w.+-]+@[\w-]+\.[\w.]+\w)/).map((part) =>
+    part === '/account' ? <a href="/account">/account</a>
+      : /^[\w.+-]+@[\w-]+\.[\w.]+\w$/.test(part) ? <a href={`mailto:${part}`}>{part}</a>
+      : part);
+
 export const ContentPage = ({ page, brand }: { page: Pg; brand: string }) => (
   <div class="wrap section narrow prose">
     <h1>{page.title}</h1>
     {page.sections.map((s) => (
       <>
         {s.h ? <h2>{s.h}</h2> : null}
-        {s.p.map((t) => <p>{t.replace('We are', `${brand} is`).split('/account').map((part, i, arr) => (i < arr.length - 1 ? <>{part}<a href="/account">/account</a></> : part))}</p>)}
+        {s.p.map((t) => <p>{linkify(t.replace('We are', `${brand} is`))}</p>)}
       </>
     ))}
   </div>

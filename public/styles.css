@@ -303,6 +303,8 @@ table.data th { background: #f0f3f7; }
 .footer-grid h2 { font-size: 14px; color: #fff; margin: 0 0 10px; font-family: Inter, sans-serif; text-transform: uppercase; letter-spacing: .06em; }
 .footer-grid a { display: block; color: #c7d0dd; padding: 4px 0; text-decoration: none; }
 .footer-grid a:hover { color: #fff; }
+.footer-grid a.footer-email { display: inline-flex; align-items: center; gap: 8px; color: #fff; font-weight: 600; font-size: 15px; }
+.footer-email svg { color: #FFB547; }
 .footer-brand { font-weight: 700; font-size: 22px; color: #fff; }
 .footer-bottom { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-top: 18px; padding-bottom: 24px; border-top: 1px solid #263244; font-size: 13px; color: #8f9aab; }
 
