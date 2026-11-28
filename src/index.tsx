@@ -14,6 +14,7 @@ import { EQUIPMENT, EquipmentArt } from './equipment';
 import { COLUMNS, COLUMN_HELP, MAX_ROWS, exportRows, reindexAll, upsertProducts, validateRows } from './catalog';
 import { parseCsv, toCsv } from './csv';
 import { buildSummary, sendDailySummary, summaryEmail } from './summary';
+import { AUTO_REASONS, MAX_PHOTOS, MAX_PHOTO_BYTES, REASONS, RETURN_STATUS, RETURN_WINDOW_DAYS, contactSuppliers, emailCustomerResolution, loadReturn, notifyNewReturn, photoMime, photoToken, refundOrder, returnNo } from './returns';
 import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, signOut, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
 import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
@@ -770,7 +771,7 @@ app.post('/webhooks/stripe', async (c) => {
     const res = await c.env.DB.prepare(
       `UPDATE orders SET status = 'paid', email = ?1, customer_name = ?2, province = ?3, city = ?4,
          shipping_cents = ?5, tax_cents = ?6, total_cents = ?7, phone = ?8, address_line1 = ?9,
-         address_line2 = ?10, postal_code = ?11, paid_at = datetime('now')
+         address_line2 = ?10, postal_code = ?11, payment_intent = ?13, paid_at = datetime('now')
        WHERE stripe_session_id = ?12 AND status = 'pending'`,
     )
       .bind(
@@ -786,6 +787,7 @@ app.post('/webhooks/stripe', async (c) => {
         addr.line2 ?? null,
         addr.postal_code ?? null,
         s.id,
+        typeof s.payment_intent === 'string' ? s.payment_intent : s.payment_intent?.id ?? null,
       )
       .run();
     // Only the first delivery of this event changes the row, so emails go out exactly once.
@@ -1007,8 +1009,9 @@ app.get('/account', async (c) => {
     return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : undefined} /></div>);
   }
   const { results: orders } = await c.env.DB.prepare(
-    "SELECT id, status, total_cents, subtotal_cents, shipping_cents, created_at, tracking, carrier FROM orders WHERE (customer_id = ?1 OR email = ?2) AND status != 'pending' ORDER BY id DESC LIMIT 50",
+    "SELECT id, status, total_cents, subtotal_cents, shipping_cents, created_at, tracking, carrier, shipped_at FROM orders WHERE (customer_id = ?1 OR email = ?2) AND status != 'pending' ORDER BY id DESC LIMIT 50",
   ).bind(cust.id, cust.email).all<any>();
+  const { results: myReturns } = await c.env.DB.prepare('SELECT id, order_id, reason, status, created_at FROM returns WHERE customer_id = ?1 OR email = ?2 ORDER BY id DESC LIMIT 50').bind(cust.id, cust.email).all<any>();
   const msg = c.req.query('msg');
   const statusBox: Record<string, any> = {
     approved: <p class="flash ok"><strong>Trade account approved.</strong> You now see trade prices and trade-only parts across the site.</p>,
@@ -1031,7 +1034,7 @@ app.get('/account', async (c) => {
             <table class="specs"><tbody>
               {orders.map((o) => {
                 const link = trackingLink(o.carrier, o.tracking);
-                return <tr><th scope="row">{orderNo(o.id)}<div class="small muted">{String(o.created_at).slice(0, 10)}</div></th><td>{STATUS_LABEL[o.status as keyof typeof STATUS_LABEL]?.replace('Paid: order from supplier', 'Processing') ?? o.status} · {money(o.total_cents ?? o.subtotal_cents + o.shipping_cents)}{link ? <div><a href={link} target="_blank" rel="noopener">Track package</a></div> : null}</td></tr>;
+                return <tr><th scope="row">{orderNo(o.id)}<div class="small muted">{String(o.created_at).slice(0, 10)}</div></th><td>{STATUS_LABEL[o.status as keyof typeof STATUS_LABEL]?.replace('Paid: order from supplier', 'Processing') ?? o.status} · {money(o.total_cents ?? o.subtotal_cents + o.shipping_cents)}{link ? <div><a href={link} target="_blank" rel="noopener">Track package</a></div> : null}{returnable(o) ? <div><a href={`/account/returns/new?order=${o.id}`}>Report a problem / return</a></div> : null}</td></tr>;
               })}
             </tbody></table>
           ) : <p class="muted">No orders yet.</p>}
@@ -1063,6 +1066,12 @@ app.get('/account', async (c) => {
           </form>
         )}
       </div>
+      {myReturns.length ? (
+        <section class="panel" style="margin-top:20px">
+          <h2>My returns</h2>
+          <table class="specs"><tbody>{myReturns.map((r) => <tr><th scope="row">{returnNo(r.id)}<div class="small muted">{String(r.created_at).slice(0, 10)} · order {orderNo(r.order_id)}</div></th><td>{REASONS[r.reason]}<div><span class={`status-pill rt-${r.status}`}>{RETURN_STATUS[r.status] ?? r.status}</span></div></td></tr>)}</tbody></table>
+        </section>
+      ) : null}
       <form method="post" action="/account/logout" style="margin-top:24px"><button class="btn" type="submit">Sign out</button></form>
     </div>,
   );
@@ -1119,6 +1128,131 @@ app.post('/account/trade-apply', async (c) => {
       `New trade application from ${s('company', 120)} (${cust.email}). Review: ${c.env.SITE_URL}/admin/trade`));
   }
   return c.redirect(`/account?msg=${encodeURIComponent('Application sent. We will email you when it is reviewed.')}`, 303);
+});
+
+// ---------- Returns: customer side ----------
+const daysSince = (sqlTime: string | null) => (sqlTime ? (Date.now() - new Date(sqlTime.replace(' ', 'T') + 'Z').getTime()) / 86400000 : Infinity);
+/** Shipped or delivered, and shipped within the return window. */
+const returnable = (o: { status: string; shipped_at?: string | null }) => ['shipped', 'delivered'].includes(o.status) && daysSince(o.shipped_at ?? null) <= RETURN_WINDOW_DAYS;
+
+async function myOrder(c: Context<AppEnv>, orderId: number) {
+  const cust = c.get('customer');
+  if (!cust || !Number.isInteger(orderId)) return null;
+  const o = await c.env.DB.prepare('SELECT * FROM orders WHERE id = ?1 AND (customer_id = ?2 OR email = ?3)').bind(orderId, cust.id, cust.email).first<any>();
+  if (!o) return null;
+  const { results: items } = await c.env.DB.prepare(
+    `SELECT oi.id, oi.sku, oi.name, oi.qty, oi.price_cents, oi.supplier,
+       oi.qty - COALESCE((SELECT SUM(ri.qty) FROM return_items ri JOIN returns r ON r.id = ri.return_id WHERE ri.order_item_id = oi.id AND r.status != 'denied'), 0) AS left_qty
+     FROM order_items oi WHERE oi.order_id = ?1 ORDER BY oi.id`,
+  ).bind(orderId).all<any>();
+  return { o, items };
+}
+
+app.get('/account/returns/new', async (c) => {
+  if (!c.get('customer')) return c.redirect('/account', 303);
+  const data = await myOrder(c, Number(c.req.query('order')));
+  if (!data) return c.notFound();
+  const { o, items } = data;
+  const err = c.req.query('err');
+  if (!returnable(o)) return page(c, 'Return', <div class="wrap section narrow"><p><a href="/account">← My account</a></p><div class="flash bad">This order can't be returned online (returns are open for {RETURN_WINDOW_DAYS} days after shipping). Please <a href="/pages/contact">contact us</a>.</div></div>);
+  const open = items.filter((i: any) => i.left_qty > 0);
+  return page(
+    c,
+    'Report a problem',
+    <div class="wrap section narrow">
+      <p><a href="/account">← My account</a></p>
+      <h1>Report a problem with order {orderNo(o.id)}</h1>
+      {err ? <p class="flash bad" role="alert">{err}</p> : null}
+      {open.length ? (
+        <form method="post" action="/account/returns" enctype="multipart/form-data" class="panel form tight return-form">
+          <input type="hidden" name="order" value={String(o.id)} />
+          <fieldset class="stacked">
+            <legend>Which parts?</legend>
+            {open.map((i: any) => (
+              <label class="return-item"><span><strong>{i.name}</strong><span class="small muted"> · {i.sku}</span></span>
+                <select name={`qty_${i.id}`} aria-label={`Quantity to return for ${i.name}`}>
+                  <option value="0">0</option>
+                  {Array.from({ length: i.left_qty }, (_, n) => <option value={String(n + 1)} selected={n + 1 === i.left_qty && open.length === 1}>{n + 1}</option>)}
+                </select>
+              </label>
+            ))}
+          </fieldset>
+          <fieldset class="stacked">
+            <legend>What happened?</legend>
+            {Object.entries(REASONS).map(([k, v]) => <label class="check"><input type="radio" name="reason" value={k} required /> {v}</label>)}
+          </fieldset>
+          <label>Tell us more <textarea name="details" rows={3} maxlength={1000} placeholder="e.g. box was crushed, motor hums but won't spin, received 35+5 instead of 45+5"></textarea></label>
+          <label>Photos (needed for damaged, defective or wrong parts, up to {MAX_PHOTOS})
+            <input type="file" name="photos" accept="image/jpeg,image/png,image/webp" multiple data-compress="1" />
+          </label>
+          <p class="small muted">Photograph the part, its label and the box. Photos are only shared with the supplier handling your claim.</p>
+          <fieldset class="stacked">
+            <legend>What would you like?</legend>
+            <label class="check"><input type="radio" name="wants" value="replacement" checked /> A replacement</label>
+            <label class="check"><input type="radio" name="wants" value="refund" /> A refund</label>
+          </fieldset>
+          <button class="btn btn-primary btn-lg" type="submit">Send request</button>
+        </form>
+      ) : <p class="flash ok">Every part on this order already has a return request.</p>}
+    </div>,
+  );
+});
+
+app.post('/account/returns', async (c) => {
+  if (!c.get('customer')) return c.redirect('/account', 303);
+  const f = await c.req.parseBody({ all: true });
+  const one = (k: string) => (Array.isArray(f[k]) ? (f[k] as any[])[0] : f[k]);
+  const orderId = Number(one('order'));
+  const data = await myOrder(c, orderId);
+  if (!data) return c.notFound();
+  const back = (m: string) => c.redirect(`/account/returns/new?order=${orderId}&err=${encodeURIComponent(m)}`, 303);
+  if (!returnable(data.o)) return back('This order is outside the return window.');
+  const reason = String(one('reason') ?? '');
+  const wants = one('wants') === 'refund' ? 'refund' : 'replacement';
+  if (!REASONS[reason]) return back('Choose what happened.');
+  const chosen = data.items
+    .map((i: any) => ({ ...i, want: Math.floor(Number(one(`qty_${i.id}`) ?? 0)) }))
+    .filter((i: any) => i.want > 0);
+  if (!chosen.length) return back('Choose at least one part and quantity.');
+  if (chosen.some((i: any) => i.want > i.left_qty)) return back('Quantity is more than you can return.');
+  const files = ([] as unknown[]).concat(f.photos ?? []).filter((x): x is File => x instanceof File && x.size > 0);
+  if (files.length > MAX_PHOTOS) return back(`Up to ${MAX_PHOTOS} photos.`);
+  const photos: { mime: string; bytes: Uint8Array }[] = [];
+  for (const file of files) {
+    if (file.size > MAX_PHOTO_BYTES) return back('Each photo must be under 1.5 MB. Try a smaller photo.');
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const mime = photoMime(bytes);
+    if (!mime) return back('Photos must be JPG, PNG or WebP images.');
+    photos.push({ mime, bytes });
+  }
+  if (AUTO_REASONS.includes(reason) && !photos.length) return back('Please add at least one photo so the supplier can approve the claim quickly.');
+  const cust = c.get('customer')!;
+  const ret = await c.env.DB.prepare('INSERT INTO returns (order_id, customer_id, email, reason, details, wants) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id')
+    .bind(orderId, cust.id, cust.email, reason, String(one('details') ?? '').trim().slice(0, 1000) || null, wants).first<{ id: number }>();
+  if (!ret) return back('Something went wrong. Please try again.');
+  await c.env.DB.batch([
+    ...chosen.map((i: any) => c.env.DB.prepare('INSERT INTO return_items (return_id, order_item_id, sku, name, qty, price_cents, supplier) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)').bind(ret.id, i.id, i.sku, i.name, i.want, i.price_cents, i.supplier)),
+    ...photos.map((p) => c.env.DB.prepare('INSERT INTO return_photos (return_id, token, mime, size, data) VALUES (?1, ?2, ?3, ?4, ?5)').bind(ret.id, photoToken(), p.mime, p.bytes.length, p.bytes)),
+  ]);
+  c.executionCtx.waitUntil(
+    (async () => {
+      // Supplier at fault: contact the exact supplier right away (unless switched off), then tell the customer and you.
+      if (AUTO_REASONS.includes(reason) && c.env.AUTO_SUPPLIER_RMA !== 'false') await contactSuppliers(c.env, ret.id);
+      else for (const s of new Set(chosen.map((i: any) => i.supplier || 'UNASSIGNED'))) await c.env.DB.prepare('INSERT OR IGNORE INTO supplier_rmas (return_id, supplier) VALUES (?1, ?2)').bind(ret.id, s).run();
+      await notifyNewReturn(c.env, ret.id);
+    })(),
+  );
+  return c.redirect(`/account?msg=${encodeURIComponent(`Return request ${returnNo(ret.id)} sent. We'll email you shortly.`)}`, 303);
+});
+
+// Photo links for the supplier/admin. Unguessable token; never indexed.
+app.get('/return-photo/:token', async (c) => {
+  const token = c.req.param('token');
+  if (!/^[a-f0-9]{48}$/.test(token)) return c.notFound();
+  const p = await c.env.DB.prepare('SELECT mime, data FROM return_photos WHERE token = ?1').bind(token).first<{ mime: string; data: ArrayBuffer | number[] }>();
+  if (!p) return c.notFound();
+  const bytes = p.data instanceof ArrayBuffer ? new Uint8Array(p.data) : new Uint8Array(p.data);
+  return c.body(bytes, 200, { 'Content-Type': p.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex', 'Content-Disposition': 'inline' });
 });
 
 // ---------- "Can't find your part?" ----------
@@ -1208,7 +1342,7 @@ app.get('/admin/', async (c) => {
     'Admin',
     <div class="wrap section">
       <h1>Store dashboard</h1>
-      <nav class="admin-nav" aria-label="Admin"><a href="/admin/products">Products &amp; CSV import</a><a href="/admin/trade">Trade accounts</a><a href="/admin/summary">Daily summary</a><a href="/admin/emails">Email outbox</a></nav>
+      <nav class="admin-nav" aria-label="Admin"><a href="/admin/products">Products &amp; CSV import</a><a href="/admin/trade">Trade accounts</a><a href="/admin/returns">Returns</a><a href="/admin/suppliers">Suppliers</a><a href="/admin/summary">Daily summary</a><a href="/admin/emails">Email outbox</a></nav>
       <h2>Needs action</h2>
       <T
         head={['Order', 'Paid', 'Status', 'Customer', 'Prov.', 'Total', '']}
@@ -1704,6 +1838,224 @@ app.post('/admin/trade/:id/:action', async (c) => {
     if (f.confirm !== 'yes') return back('Tick confirm to remove trade access.');
     await c.env.DB.prepare("UPDATE customers SET trade_status = 'none', decided_at = datetime('now') WHERE id = ?1").bind(id).run();
     return back(`Trade access removed for ${cust.company ?? cust.email}.`);
+  }
+  return c.notFound();
+});
+
+// ---------- Suppliers (admin) ----------
+app.get('/admin/suppliers', async (c) => {
+  const [{ results: list }, { results: missing }] = await Promise.all([
+    c.env.DB.prepare('SELECT * FROM suppliers ORDER BY name').all<any>(),
+    c.env.DB.prepare("SELECT DISTINCT supplier FROM products WHERE supplier IS NOT NULL AND supplier != '' AND supplier != 'SAMPLE' AND supplier NOT IN (SELECT name FROM suppliers) ORDER BY supplier").all<{ supplier: string }>(),
+  ]);
+  const msg = c.req.query('msg');
+  const Form = (props: { s?: any }) => (
+    <form method="post" action="/admin/suppliers" class="panel form tight supplier-form">
+      {props.s ? <input type="hidden" name="id" value={String(props.s.id)} /> : null}
+      <label>Name (exactly as in your product CSV "supplier" column) <input name="name" required maxlength={80} value={props.s?.name ?? ''} /></label>
+      <label>Returns / RMA email <input name="returns_email" type="email" maxlength={200} value={props.s?.returns_email ?? ''} /></label>
+      <label>Orders email <input name="orders_email" type="email" maxlength={200} value={props.s?.orders_email ?? ''} /></label>
+      <label>Phone <input name="phone" maxlength={30} value={props.s?.phone ?? ''} /></label>
+      <label>Your account number with them <input name="account_number" maxlength={60} value={props.s?.account_number ?? ''} /></label>
+      <label>Their return window (days) <input name="return_window_days" type="number" min="0" max="365" value={String(props.s?.return_window_days ?? 30)} /></label>
+      <label class="check"><input type="checkbox" name="auto_rma" value="1" checked={props.s ? !!props.s.auto_rma : true} /> Email them automatically for damaged, defective or wrong parts</label>
+      <label>Notes <textarea name="notes" rows={2} maxlength={500}>{props.s?.notes ?? ''}</textarea></label>
+      <button class="btn btn-primary" type="submit">{props.s ? 'Save' : 'Add supplier'}</button>
+    </form>
+  );
+  return page(
+    c,
+    'Suppliers',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Suppliers</h1>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      {missing.length ? <p class="notice">Products use these suppliers that have no contact details yet, so returns can't go to them automatically: <strong>{missing.map((m) => m.supplier).join(', ')}</strong></p> : null}
+      <div class="supplier-grid">
+        {list.map((s) => <Form s={s} />)}
+        <div><h2 class="sub-h" style="margin-top:0">Add a supplier</h2><Form /></div>
+      </div>
+    </div>,
+  );
+});
+
+app.post('/admin/suppliers', async (c) => {
+  const f = await c.req.parseBody();
+  const s = (k: string, n: number) => String(f[k] ?? '').trim().slice(0, n);
+  const name = s('name', 80);
+  const email = s('returns_email', 200).toLowerCase();
+  const oemail = s('orders_email', 200).toLowerCase();
+  const isEmail = (e: string) => !e || /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(e);
+  if (name.length < 2 || !isEmail(email) || !isEmail(oemail)) return c.redirect(`/admin/suppliers?msg=${encodeURIComponent('Check the name and email addresses.')}`, 303);
+  const days = Math.max(0, Math.min(365, Math.floor(Number(f.return_window_days) || 30)));
+  const vals = [name, email || null, oemail || null, s('phone', 30) || null, s('account_number', 60) || null, days, f.auto_rma === '1' ? 1 : 0, s('notes', 500) || null];
+  try {
+    if (f.id) await c.env.DB.prepare('UPDATE suppliers SET name=?1, returns_email=?2, orders_email=?3, phone=?4, account_number=?5, return_window_days=?6, auto_rma=?7, notes=?8 WHERE id = ?9').bind(...vals, Number(f.id)).run();
+    else await c.env.DB.prepare('INSERT INTO suppliers (name, returns_email, orders_email, phone, account_number, return_window_days, auto_rma, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)').bind(...vals).run();
+  } catch {
+    return c.redirect(`/admin/suppliers?msg=${encodeURIComponent(`A supplier named "${name}" already exists.`)}`, 303);
+  }
+  return c.redirect(`/admin/suppliers?msg=${encodeURIComponent(`${name} saved.`)}`, 303);
+});
+
+// ---------- Returns (admin) ----------
+app.get('/admin/returns', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT r.*, (SELECT GROUP_CONCAT(sr.supplier || ':' || sr.status, ', ') FROM supplier_rmas sr WHERE sr.return_id = r.id) rmas
+     FROM returns r ORDER BY CASE WHEN r.status IN ('refunded','replaced','denied') THEN 1 ELSE 0 END, r.id DESC LIMIT 200`,
+  ).all<any>();
+  return page(
+    c,
+    'Returns',
+    <div class="wrap section">
+      <p><a href="/admin/">← Dashboard</a></p>
+      <h1>Returns</h1>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th scope="col">Return</th><th scope="col">Order</th><th scope="col">Customer</th><th scope="col">Reason</th><th scope="col">Wants</th><th scope="col">Status</th><th scope="col">Suppliers</th><th scope="col">Opened</th></tr></thead>
+        <tbody>{results.length ? results.map((r) => (
+          <tr><td><a href={`/admin/returns/${r.id}`}>{returnNo(r.id)}</a></td><td>{orderNo(r.order_id)}</td><td>{r.email}</td><td>{REASONS[r.reason]}</td><td>{r.wants}</td>
+            <td><span class={`status-pill rt-${r.status}`}>{RETURN_STATUS[r.status] ?? r.status}</span></td><td class="small">{(r.rmas ?? '').replace(/needs_contact/g, 'CONTACT MANUALLY')}</td><td>{String(r.created_at).slice(0, 10)}</td></tr>
+        )) : <tr><td colspan={8}>No returns yet</td></tr>}</tbody>
+      </table></div>
+    </div>,
+  );
+});
+
+app.get('/admin/returns/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const data = Number.isInteger(id) ? await loadReturn(c.env.DB, id) : null;
+  if (!data) return c.notFound();
+  const { r, items, photos, rmas, order } = data;
+  const itemsValue = items.reduce((a, i) => a + i.price_cents * i.qty, 0);
+  const left = (order.total_cents ?? 0) - (order.refunded_cents ?? 0);
+  const suggested = Math.min(itemsValue, left);
+  const done = ['refunded', 'replaced', 'denied'].includes(r.status);
+  const msg = c.req.query('msg');
+  const err = c.req.query('err');
+  return page(
+    c,
+    `Return ${returnNo(id)}`,
+    <div class="wrap section">
+      <p><a href="/admin/returns">← Returns</a></p>
+      <div class="order-head"><h1>Return {returnNo(id)}</h1><span class={`status-pill rt-${r.status}`}>{RETURN_STATUS[r.status] ?? r.status}</span></div>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      {err ? <p class="flash bad" role="alert">{err}</p> : null}
+      <div class="detail-grid">
+        <section class="panel">
+          <h2>Request</h2>
+          <p><strong>{REASONS[r.reason]}</strong> · wants a <strong>{r.wants}</strong></p>
+          <p>{r.email} · <a href={`/admin/orders/${order.id}`}>order {orderNo(order.id)}</a>{order.supplier_ref ? ` · supplier order ${order.supplier_ref}` : ''}</p>
+          {r.details ? <p class="ask">“{r.details}”</p> : null}
+          <ul>{items.map((i) => <li>{i.qty} × {i.name} ({i.sku}) · {money(i.price_cents)} each · supplier: {i.supplier ?? '—'}</li>)}</ul>
+          {photos.length ? <div class="photo-row">{photos.map((p) => <a href={`/return-photo/${p.token}`} target="_blank" rel="noopener"><img src={`/return-photo/${p.token}`} alt="Customer photo" loading="lazy" /></a>)}</div> : <p class="muted">No photos.</p>}
+          {r.resolution_note ? <p class="small muted">Note: {r.resolution_note}</p> : null}
+        </section>
+        <section class="panel">
+          <h2>Resolve</h2>
+          {done ? <p>Closed: {RETURN_STATUS[r.status]}{r.refund_cents ? ` (${money(r.refund_cents)})` : ''}.</p> : (
+            <div class="resolve">
+              {r.status === 'requested' && r.reason === 'changed_mind' ? (
+                <form method="post" action={`/admin/returns/${id}/approve`} class="form tight">
+                  <label>Return instructions for the customer <textarea name="note" rows={2} required maxlength={500}>Please ship the unused part in its original box to the address we'll send you. Return shipping is paid by you.</textarea></label>
+                  <button class="btn btn-primary" type="submit">Approve and contact supplier</button>
+                </form>
+              ) : null}
+              <form method="post" action={`/admin/returns/${id}/replaced`} class="form tight">
+                <label>Replacement note for the customer <input name="note" maxlength={300} placeholder="e.g. Supplier is shipping a new motor today" /></label>
+                <button class="btn btn-dark" type="submit">Replacement sent: email customer</button>
+              </form>
+              <form method="post" action={`/admin/returns/${id}/refund`} class="form tight">
+                <label>Refund amount (CAD), max {money(left)} <input name="amount" required inputmode="decimal" value={(suggested / 100).toFixed(2)} pattern="[0-9]+(\.[0-9]{1,2})?" /></label>
+                <label class="check"><input type="checkbox" name="confirm" value="yes" required /> Refund this amount to the customer's card now</label>
+                <button class="btn btn-primary" type="submit" disabled={left <= 0}>Refund through Stripe</button>
+              </form>
+              <form method="post" action={`/admin/returns/${id}/deny`} class="form tight">
+                <label>Reason (sent to the customer) <input name="note" required maxlength={300} /></label>
+                <button class="btn" type="submit">Deny return</button>
+              </form>
+            </div>
+          )}
+        </section>
+      </div>
+      <h2 class="sub-h">Suppliers</h2>
+      {rmas.map((m) => (
+        <form method="post" action={`/admin/returns/${id}/rma/${m.id}`} class="panel form tight rma-row">
+          <div class="supplier-head"><h3>{m.supplier} <span class={`status-pill rma-${m.status}`}>{m.status === 'needs_contact' ? 'contact manually' : m.status.replace('_', ' ')}</span></h3>
+            {m.emailed_at ? <span class="small muted">emailed {m.emailed_at}</span> : null}</div>
+          <div class="rma-fields">
+            <label>RMA number <input name="rma_number" maxlength={60} value={m.rma_number ?? ''} /></label>
+            <label>Credit received (CAD) <input name="credit" inputmode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={m.credit_cents == null ? '' : (m.credit_cents / 100).toFixed(2)} /></label>
+            <label>Status
+              <select name="status">{['needs_contact', 'emailed', 'rma_received', 'credited', 'refused'].map((s) => <option value={s} selected={m.status === s}>{s.replace('_', ' ')}</option>)}</select>
+            </label>
+          </div>
+          <label>Notes <input name="notes" maxlength={300} value={m.notes ?? ''} /></label>
+          <div class="btn-row"><button class="btn btn-dark" type="submit">Save</button></div>
+        </form>
+      ))}
+      {!done ? <form method="post" action={`/admin/returns/${id}/contact`} class="btn-row"><button class="btn" type="submit">Email supplier(s) now</button><span class="small muted">Sends the return request again to every supplier with a returns email.</span></form> : null}
+    </div>,
+  );
+});
+
+app.post('/admin/returns/:id/rma/:rmaId', async (c) => {
+  const id = Number(c.req.param('id'));
+  const rmaId = Number(c.req.param('rmaId'));
+  const f = await c.req.parseBody();
+  const status = String(f.status ?? '');
+  if (!['needs_contact', 'emailed', 'rma_received', 'credited', 'refused'].includes(status)) return c.redirect(`/admin/returns/${id}?err=Bad+status`, 303);
+  const creditRaw = String(f.credit ?? '').trim();
+  if (creditRaw && !/^\d+(\.\d{1,2})?$/.test(creditRaw)) return c.redirect(`/admin/returns/${id}?err=${encodeURIComponent('Credit must be a number like 45.00')}`, 303);
+  await c.env.DB.prepare('UPDATE supplier_rmas SET rma_number = ?1, credit_cents = ?2, status = ?3, notes = ?4 WHERE id = ?5 AND return_id = ?6')
+    .bind(String(f.rma_number ?? '').trim().slice(0, 60) || null, creditRaw ? Math.round(Number(creditRaw) * 100) : null, status, String(f.notes ?? '').trim().slice(0, 300) || null, rmaId, id).run();
+  return c.redirect(`/admin/returns/${id}?msg=Supplier+details+saved`, 303);
+});
+
+app.post('/admin/returns/:id/:action', async (c) => {
+  const id = Number(c.req.param('id'));
+  const action = c.req.param('action');
+  const data = Number.isInteger(id) ? await loadReturn(c.env.DB, id) : null;
+  if (!data) return c.notFound();
+  const { r } = data;
+  const go = (m: string, bad = false) => c.redirect(`/admin/returns/${id}?${bad ? 'err' : 'msg'}=${encodeURIComponent(m)}`, 303);
+  if (['refunded', 'replaced', 'denied'].includes(r.status)) return go('This return is already closed.', true);
+  const f = await c.req.parseBody();
+  const note = String(f.note ?? '').trim().slice(0, 500);
+  if (action === 'contact') {
+    const res = await contactSuppliers(c.env, id, true);
+    return go(`Emailed ${res.emailed} supplier(s).${res.manual.length ? ` No returns email for: ${res.manual.join(', ')}. Add it in Suppliers or call them.` : ''}`, res.emailed === 0);
+  }
+  if (action === 'approve') {
+    if (!note) return go('Write the return instructions.', true);
+    await c.env.DB.prepare("UPDATE returns SET status = 'approved', resolution_note = ?1, updated_at = datetime('now') WHERE id = ?2 AND status = 'requested'").bind(note, id).run();
+    await emailCustomerResolution(c.env, r, 'approved', note);
+    const res = await contactSuppliers(c.env, id, true);
+    return go(`Approved. Customer emailed. Emailed ${res.emailed} supplier(s).${res.manual.length ? ` Contact manually: ${res.manual.join(', ')}` : ''}`);
+  }
+  if (action === 'replaced') {
+    await c.env.DB.prepare("UPDATE returns SET status = 'replaced', resolution_note = ?1, updated_at = datetime('now') WHERE id = ?2").bind(note || null, id).run();
+    await emailCustomerResolution(c.env, r, 'replaced', note);
+    return go('Marked as replaced. Customer emailed.');
+  }
+  if (action === 'refund') {
+    if (f.confirm !== 'yes') return go('Tick the box to confirm the refund.', true);
+    const raw = String(f.amount ?? '').trim();
+    if (!/^\d+(\.\d{1,2})?$/.test(raw)) return go('Refund amount must look like 45.00', true);
+    const cents = Math.round(Number(raw) * 100);
+    try {
+      const refundId = await refundOrder(c.env, r.order_id, cents);
+      await c.env.DB.prepare("UPDATE returns SET status = 'refunded', refund_cents = ?1, stripe_refund_id = ?2, resolution_note = ?3, updated_at = datetime('now') WHERE id = ?4").bind(cents, refundId, note || null, id).run();
+      await emailCustomerResolution(c.env, r, 'refunded', note, cents);
+      return go(`Refunded ${money(cents)} through Stripe. Customer emailed.`);
+    } catch (e) {
+      return go(`Refund not done: ${(e as Error).message}`, true);
+    }
+  }
+  if (action === 'deny') {
+    if (!note) return go('Give a reason.', true);
+    await c.env.DB.prepare("UPDATE returns SET status = 'denied', resolution_note = ?1, updated_at = datetime('now') WHERE id = ?2").bind(note, id).run();
+    await emailCustomerResolution(c.env, r, 'denied', note);
+    return go('Denied. Customer emailed.');
   }
   return c.notFound();
 });

@@ -477,3 +477,24 @@ code { background: var(--bg); padding: 2px 6px; border-radius: 6px; font-size: 1
 .inline-reject input { min-height: 40px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
 .finder-card input[type=email], .finder-card input[type=tel] { min-height: 48px; padding: 0 12px; border: 2px solid var(--line); border-radius: 12px; font: inherit; }
 .finder-card input[type=email]:focus { border-color: var(--accent); outline: none; }
+
+/* Returns + suppliers */
+.return-form fieldset.stacked, fieldset.stacked { flex-direction: column; flex-wrap: nowrap; }
+.return-item { display: flex !important; flex-direction: row !important; justify-content: space-between; align-items: center; gap: 12px; font-weight: 400 !important; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.return-item select { min-height: 40px; }
+.photo-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.photo-row img { width: 140px; height: 140px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); }
+.resolve { display: flex; flex-direction: column; gap: 18px; }
+.resolve form { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.rma-row { margin-bottom: 14px; }
+.rma-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 8px; }
+.supplier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+.rt-requested, .rt-approved { background: #fff1d6; color: #7a4b00; }
+.rt-sent_to_supplier { background: #e6f0fd; color: #124c99; }
+.rt-replaced, .rt-refunded { background: #e7f6ee; color: #136a33; }
+.rt-denied { background: #fde8eb; color: #9b1c2e; }
+.rma-needs_contact, .rma-refused { background: #fde8eb; color: #9b1c2e; }
+.rma-emailed { background: #e6f0fd; color: #124c99; }
+.rma-rma_received, .rma-credited { background: #e7f6ee; color: #136a33; }
+.form.tight.rma-row, .form.tight.supplier-form, .form.tight.return-form { padding: 22px; }

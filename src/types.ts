@@ -15,6 +15,7 @@ export type Env = {
   STRIPE_API_BASE?: string; // tests only: point Stripe calls at a fake server
   STRIPE_WEBHOOK_SECRET?: string;
   ADMIN_PASSWORD?: string;
+  AUTO_SUPPLIER_RMA?: string; // 'false' turns off automatic supplier return emails
   RESEND_API_KEY?: string;
   RESEND_API_URL?: string;
   EMAIL_FROM?: string;

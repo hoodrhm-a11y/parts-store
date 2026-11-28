@@ -31,6 +31,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  // Shrink big photos in the browser before upload (keeps them under the 1.5 MB limit).
+  document.querySelectorAll('input[type=file][data-compress]').forEach((input) => {
+    input.addEventListener('change', async () => {
+      if (!window.DataTransfer || !input.files) return;
+      const out = new DataTransfer();
+      for (const file of Array.from(input.files).slice(0, 3)) {
+        if (file.size <= 1400000 || !/^image\/(jpeg|png|webp)$/.test(file.type)) { out.items.add(file); continue; }
+        try {
+          const img = await createImageBitmap(file);
+          const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.82));
+          out.items.add(blob ? new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }) : file);
+        } catch (e) { out.items.add(file); }
+      }
+      input.files = out.files;
+    });
+  });
+
   // Quantity steppers.
   document.querySelectorAll('[data-step]').forEach((btn) => {
     btn.addEventListener('click', () => {

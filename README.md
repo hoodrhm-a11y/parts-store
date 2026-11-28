@@ -104,3 +104,17 @@ no results. Preview it and "Send it to me now" at `/admin/summary`. Needs `OWNER
 - **Trade-only parts** (`trade_only = yes`, e.g. refrigerant, gas valves) can only be bought by approved
   trade accounts and are left out of the Google Shopping feed.
 - CSV columns: `trade_price` (must be below price and not below cost), `trade_only` (yes/no).
+
+## Returns (automatic supplier contact)
+- Customers sign in → My account → **Report a problem / return** on shipped or delivered orders
+  (within 30 days of shipping). They pick parts + quantities, the reason, add up to 3 photos
+  (JPG/PNG/WebP, checked by content, shrunk in the browser) and choose replacement or refund.
+- **Damaged, defective or wrong part**: photos required; the site **immediately emails the exact
+  supplier** of each part (from `/admin/suppliers`: returns email, your account #) with their order #,
+  part numbers, photos (private links), customer address for a blind replacement, and asks for an RMA.
+  Each supplier only sees its own parts. Set `AUTO_SUPPLIER_RMA=false` to turn this off.
+- **Changed mind**: waits for your approval, then the supplier is contacted.
+- Suppliers without a returns email are flagged **contact manually** (admin, owner email, daily summary).
+- `/admin/returns/<id>`: record RMA number + supplier credit, mark replacement sent, **refund through
+  Stripe** (needs confirmation, never more than paid minus earlier refunds), or deny with a reason.
+  The customer is emailed at each step and sees the status in My account.
