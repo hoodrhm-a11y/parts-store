@@ -1,4 +1,4 @@
-# Parts store (placeholder brand: PartsNorth)
+# KPX Supply parts store
 
 Canadian online parts store: HVAC, appliance, auto and water filters.
 Runs on Cloudflare Workers + D1, checkout with Stripe (CAD, Canada-only shipping).
@@ -61,7 +61,7 @@ Every email is saved in `/admin/emails`; failed ones can be sent again.
 1. Create a free account at resend.com and verify your domain (needs your own domain).
 2. In Cloudflare → parts-store → Settings → Variables and Secrets add:
    - Secret `RESEND_API_KEY`
-   - Variable `EMAIL_FROM`, e.g. `PartsNorth <orders@yourdomain.ca>`
+   - Variable `EMAIL_FROM`, e.g. `KPX Supply <orders@kpxsupply.ca>`
    - Variable `OWNER_EMAIL` (where new-order alerts go)
    - Variable `SUPPORT_EMAIL` (customers' replies go here)
 Until then, emails are kept in the outbox as "not configured" and can be sent later.

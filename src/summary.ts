@@ -1,5 +1,5 @@
 import { money, type Env } from './types';
-import { orderNo, sendOutbox } from './orders';
+import { brandHtml, orderNo, sendOutbox } from './orders';
 
 const TZ = 'America/Toronto';
 
@@ -60,7 +60,7 @@ export function summaryEmail(env: Env, s: Summary) {
   const html = `<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#16181d">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#fff;border-radius:12px">
-<tr><td style="background:#16181d;color:#fff;padding:18px 24px;font-size:18px;font-weight:bold">${esc(env.BRAND)} · Daily summary for ${esc(s.day)}</td></tr>
+<tr><td style="background:#16181d;color:#fff;padding:18px 24px;font-size:18px;font-weight:bold">${brandHtml(env.BRAND)} · Daily summary for ${esc(s.day)}</td></tr>
 <tr><td style="padding:24px">
 ${action ? `<p style="background:#fff1d6;color:#7a4b00;padding:12px;border-radius:8px;font-weight:bold;margin:0 0 16px">${action} item(s) need you today.</p>` : `<p style="background:#e7f6ee;color:#0e5a2b;padding:12px;border-radius:8px;font-weight:bold;margin:0 0 16px">Nothing waiting on you.</p>`}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="6"><tr>${stat('Orders', String(s.orders))}${stat('Sales (with tax + shipping)', money(s.revenue))}${stat('Profit on parts*', money(s.profit))}</tr></table>

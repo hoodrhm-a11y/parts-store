@@ -5,6 +5,23 @@ import { jsonLd } from './seo';
 
 export type SeoOpts = { canonical?: string; noindex?: boolean; ogImage?: string; ogType?: string; schema?: unknown[] };
 
+/** Hex-nut logo mark: red nut, "KPX" in the hole. */
+const HexMark = (p: { dark?: boolean }) => (
+  <svg class="logo-mark" width="44" height="47" viewBox="0 0 80 86" aria-hidden="true">
+    <polygon points="40,4 76,24 76,62 40,82 4,62 4,24" fill="#D7263D" />
+    <circle cx="40" cy="43" r="22" fill={p.dark ? '#16181d' : '#fff'} />
+    <text x="40" y="50" text-anchor="middle" font-family="'Space Grotesk', Inter, sans-serif" font-weight="700" font-size="19" fill={p.dark ? '#FFB547' : '#16181D'}>KPX</text>
+  </svg>
+);
+
+/** "KPX Supply": first word bold, the rest in the accent colour. */
+const BrandName = (p: { brand: string }) => {
+  const i = p.brand.indexOf(' ');
+  return i > 0
+    ? <span class="logo-text">{p.brand.slice(0, i)} <span class="logo-accent">{p.brand.slice(i + 1)}</span></span>
+    : <span class="logo-text">{p.brand}</span>;
+};
+
 export const Layout = (props: { brand: string; theme?: string; title: string; cartCount: number; children: Child; q?: string; description?: string; active?: string } & SeoOpts & { customer?: { email: string; trade_status: string } | null }) => (
   <html lang="en">
     <head>
@@ -24,6 +41,10 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
       {(props.schema ?? []).map((s) => <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLd(s) }}></script>)}
       <link rel="preconnect" href="https://fonts.googleapis.com" />
       <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+      <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+      <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+      <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+      <meta name="theme-color" content="#16181d" />
       <link rel="stylesheet" href="/styles.css" />
       <script src="/app.js" defer></script>
     </head>
@@ -48,11 +69,9 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
               <a href="/pages/contact">Contact</a>
             </nav>
           </details>
-          <a href="/" class="logo">
-            <span class="logo-mark" aria-hidden="true">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z" /></svg>
-            </span>
-            <span class="logo-text">{props.brand}</span>
+          <a href="/" class="logo" aria-label={`${props.brand} home`}>
+            <HexMark />
+            <BrandName brand={props.brand} />
           </a>
           <form class="header-search" action="/search" method="get" role="search">
             <label for="hq" class="sr-only">Search parts</label>
@@ -97,7 +116,7 @@ export const Layout = (props: { brand: string; theme?: string; title: string; ca
         </div>
         <div class="wrap footer-grid">
           <div>
-            <div class="footer-brand">{props.brand}</div>
+            <div class="footer-brand"><HexMark dark /><BrandName brand={props.brand} /></div>
             <p>HVAC, appliance and auto parts, shipped from Canada.</p>
             <p class="muted-light">[BUSINESS ADDRESS] · GST/HST [NUMBER]</p>
           </div>

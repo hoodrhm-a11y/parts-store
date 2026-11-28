@@ -1,5 +1,5 @@
 import { money, type Env } from './types';
-import { orderNo, sendOutbox, type OrderRow } from './orders';
+import { brandHtml, orderNo, sendOutbox, type OrderRow } from './orders';
 import { stripePost } from './stripe';
 
 export const REASONS: Record<string, string> = {
@@ -41,7 +41,7 @@ export const photoToken = () => {
 };
 
 async function sendMail(env: Env, kind: string, to: string, subject: string, bodyHtml: string, text: string, customerId: number | null = null) {
-  const html = `<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#16181d"><div style="max-width:600px;margin:24px auto;background:#fff;border-radius:12px;overflow:hidden"><div style="background:#16181d;color:#fff;padding:16px 22px;font-weight:bold;font-size:18px">${esc(env.BRAND)}</div><div style="padding:22px">${bodyHtml}</div></div></body></html>`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#16181d"><div style="max-width:600px;margin:24px auto;background:#fff;border-radius:12px;overflow:hidden"><div style="background:#16181d;color:#fff;padding:16px 22px;font-weight:bold;font-size:18px">${brandHtml(env.BRAND)}</div><div style="padding:22px">${bodyHtml}</div></div></body></html>`;
   const row = await env.DB.prepare('INSERT INTO email_outbox (order_id, customer_id, kind, to_email, subject, html, text) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6) RETURNING id')
     .bind(customerId, kind, to, subject, html, text).first<{ id: number }>();
   if (row) await sendOutbox(env, env.DB, row.id);

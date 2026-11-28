@@ -92,11 +92,17 @@ export function supplierOrderText(o: OrderRow, items: ItemRow[], supplier: strin
 // ---------- Emails ----------
 const esc = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/** Email header brand: "KPX" white, "Supply" gold (plain text, works when images are blocked). */
+export function brandHtml(brand: string) {
+  const i = brand.indexOf(' ');
+  return i > 0 ? `${esc(brand.slice(0, i))} <span style="color:#FFB547;font-weight:normal">${esc(brand.slice(i + 1))}</span>` : esc(brand);
+}
+
 function shell(brand: string, title: string, bodyHtml: string, support: string) {
   return `<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#16181d">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:12px;overflow:hidden">
-<tr><td style="background:#16181d;color:#ffffff;padding:18px 24px;font-size:20px;font-weight:bold">${esc(brand)}</td></tr>
+<tr><td style="background:#16181d;color:#ffffff;padding:18px 24px;font-size:20px;font-weight:bold">${brandHtml(brand)}</td></tr>
 <tr><td style="padding:24px"><h1 style="font-size:22px;margin:0 0 12px">${esc(title)}</h1>${bodyHtml}</td></tr>
 <tr><td style="padding:16px 24px;background:#f5f7fa;font-size:13px;color:#566070">Questions? Reply to this email${support ? ` or write to ${esc(support)}` : ''}. Shipped from Canada · Prices in CAD.</td></tr>
 </table></td></tr></table></body></html>`;

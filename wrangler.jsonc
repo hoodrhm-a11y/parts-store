@@ -13,7 +13,7 @@
     { "binding": "DB", "database_name": "parts-store", "database_id": "fe4aedcf-449c-45b7-a277-5017c2afdc08", "migrations_dir": "migrations" }
   ],
   "vars": {
-    "BRAND": "PartsNorth",
+    "BRAND": "KPX Supply",
     "THEME": "maple",
     "SITE_URL": "https://parts-store.hoodrhm.workers.dev",
     "FREE_SHIPPING_MIN_CENTS": "9900",
