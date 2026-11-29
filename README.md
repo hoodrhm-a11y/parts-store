@@ -118,3 +118,29 @@ no results. Preview it and "Send it to me now" at `/admin/summary`. Needs `OWNER
 - `/admin/returns/<id>`: record RMA number + supplier credit, mark replacement sent, **refund through
   Stripe** (needs confirmation, never more than paid minus earlier refunds), or deny with a reason.
   The customer is emailed at each step and sees the status in My account.
+
+## Automatic supplier orders and tracking
+**When a customer pays**, each supplier on the order gets its own purchase order by email, straight away:
+their part numbers only, the customer's ship-to address, your account #, "blind ship", and **no prices**.
+- Turn it on per supplier at `/admin/suppliers`: fill in **Orders email** and tick **Send paid orders to them
+  automatically**. Off by default. Suppliers that are off stay in **Needs action** with a one-click
+  "Email this order to … now" button.
+- When every supplier on an order has been emailed, the order moves to **Ordered from supplier** by itself.
+- Each supplier is emailed once per order (Stripe retries and double clicks don't resend).
+
+**Getting tracking back (two easy ways for the supplier):**
+1. **Buttons in the PO email**: "Confirm order" / "Add tracking number" open a private page (no login) where they
+   confirm, pick the carrier and paste the tracking, or report a problem (out of stock, price change).
+2. **Just reply** to the PO email with the tracking number. Setup (once): Cloudflare → Email Routing →
+   kpxsupply.ca → Routing rules → **Create address** `orders` → action **Send to a Worker** → `parts-store`.
+   The store reads the reply (order # + tracking + carrier) and checks it really came from that order's supplier.
+   Every reply is also forwarded to `OWNER_EMAIL`, so nothing is lost.
+
+Either way the order is marked **Shipped** and the customer gets the tracking email at once. A second supplier's
+box on the same order sends "Another package has shipped". Replies without tracking, from unknown senders, or for
+the wrong order are listed on the dashboard as **Needs you** and in the daily summary.
+
+## Admin sign-in
+Sign in at `/account` with the `OWNER_EMAIL` address (or any address in `ADMIN_EMAILS`, comma-separated): the email
+link takes you straight to `/admin/` and you stay signed in for 30 days. `ADMIN_PASSWORD` still works as a backup
+(browser popup) when sent explicitly.

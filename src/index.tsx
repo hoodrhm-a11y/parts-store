@@ -6,6 +6,8 @@ import { abs, breadcrumbSchema, merchantFeed, oemNumbers, productSchema, product
 import { DEPARTMENTS, money, type Env, type Product } from './types';
 import { searchProducts, logSearch } from './search';
 import { readCart, writeCart, cartCount, clampQty, type Cart } from './cart';
+import { sendSupplierOrders, poStatus } from './purchasing';
+import { emailHandler, recordShipment } from './inbound';
 import { stripePost, verifyStripeSignature } from './stripe';
 import { ContentPage, PAGES } from './pages';
 import { PartIcon, DEPT_TINT, Ui } from './icons';
@@ -15,7 +17,7 @@ import { COLUMNS, COLUMN_HELP, MAX_ROWS, exportRows, reindexAll, upsertProducts,
 import { parseCsv, toCsv } from './csv';
 import { buildSummary, sendDailySummary, summaryEmail } from './summary';
 import { AUTO_REASONS, MAX_PHOTOS, MAX_PHOTO_BYTES, REASONS, RETURN_STATUS, RETURN_WINDOW_DAYS, contactSuppliers, emailCustomerResolution, loadReturn, notifyNewReturn, photoMime, photoToken, refundOrder, returnNo } from './returns';
-import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, signOut, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
+import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, sha256, signOut, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
 import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
 type AppEnv = { Bindings: Env; Variables: { customer: Customer | null } };
@@ -39,7 +41,7 @@ app.use('*', async (c, next) => {
   await next();
 });
 
-const PRIVATE_PATHS = /^\/(admin|cart|checkout|search|request|order|find\/photo)(\/|$)/;
+const PRIVATE_PATHS = /^\/(admin|cart|checkout|search|request|order|supplier|find\/photo)(\/|$)/;
 
 const page = (c: Context<AppEnv>, title: string, body: any, opts: { q?: string; description?: string; active?: string; cartCount?: number } & SeoOpts = {}) => {
   // Never index private pages, form results (POST) or filtered views.
@@ -810,6 +812,9 @@ app.post('/webhooks/stripe', async (c) => {
       if (row) {
         c.executionCtx.waitUntil(
           (async () => {
+            // 1) Email the order to each supplier that has automatic orders on.
+            try { await sendSupplierOrders(c.env, row.id); } catch (err) { console.error('supplier PO failed', err); }
+            // 2) Then tell the owner (the email says whether suppliers were already emailed) and the customer.
             const data = await loadOrder(c.env.DB, row.id);
             if (!data) return;
             await notify(c.env, c.env.DB, 'owner_new_order', data.o, data.items);
@@ -820,6 +825,124 @@ app.post('/webhooks/stripe', async (c) => {
     }
   }
   return c.json({ received: true });
+});
+
+// ---------- Supplier one-click page (link in each purchase order email; no login) ----------
+async function poLink(c: Context<AppEnv>) {
+  const token = c.req.param('token') ?? '';
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return null;
+  const l = await c.env.DB.prepare("SELECT * FROM po_links WHERE token_hash = ?1 AND created_at > datetime('now','-120 days')").bind(await sha256(token)).first<any>();
+  if (!l) return null;
+  const data = await loadOrder(c.env.DB, l.order_id);
+  if (!data) return null;
+  const items = data.items.filter((i) => (i.supplier || 'UNASSIGNED') === l.supplier);
+  return { l, o: data.o, items, token };
+}
+const poGone = (c: Context<AppEnv>) => page(c, 'Link not valid', <div class="wrap section narrow"><div class="card empty"><h1>This link is not valid</h1><p>It may be old or mistyped. Please reply to our purchase order email instead.</p></div></div>);
+
+app.get('/supplier/po/:token', async (c) => {
+  const x = await poLink(c);
+  if (!x) return poGone(c);
+  const { l, o, items, token } = x;
+  c.header('Referrer-Policy', 'no-referrer');
+  const { results: pkgs } = await c.env.DB.prepare('SELECT carrier, tracking, created_at FROM shipments WHERE order_id = ?1 AND (supplier = ?2 OR supplier IS NULL) ORDER BY id').bind(o.id, l.supplier).all<any>();
+  const msg = c.req.query('msg');
+  const ref = `${c.env.BRAND} ${orderNo(o.id)}`;
+  const closed = o.status === 'cancelled';
+  return page(
+    c,
+    `Purchase order ${ref}`,
+    <div class="wrap section narrow supplier-po">
+      <p class="eyebrow-dark">Dropship purchase order for {l.supplier}</p>
+      <h1>{ref}</h1>
+      {msg ? <p class="flash ok" role="status">{msg}</p> : null}
+      {closed ? <p class="flash bad">This order was cancelled. Please do not ship it.</p> : null}
+      <section class="panel">
+        <h2>Parts</h2>
+        <table class="data"><thead><tr><th scope="col">Your part #</th><th scope="col">Qty</th><th scope="col">Description</th></tr></thead>
+          <tbody>{items.map((i) => <tr><td><strong>{i.supplier_sku || i.mpn || i.sku}</strong></td><td>{i.qty}</td><td>{i.name}</td></tr>)}</tbody></table>
+        <h2 class="sub-h">Ship to</h2>
+        <p>{addressLines(o).map((a) => <>{a}<br /></>)}</p>
+        <p class="notice"><strong>Blind ship:</strong> no prices, invoices or supplier branding in the box. Packing slip reference: {ref}.</p>
+      </section>
+
+      {!closed ? (
+        <>
+          <section class="panel" id="confirm">
+            <h2>1. Confirm the order</h2>
+            {l.confirmed_at ? <p class="po-line po-sent">✓ Confirmed {l.confirmed_at}. Thank you.</p> : (
+              <form method="post" action={`/supplier/po/${token}/confirm`}><button class="btn btn-dark btn-lg" type="submit">✓ Confirm: we're processing this order</button></form>
+            )}
+          </section>
+
+          <section class="panel" id="tracking">
+            <h2>2. Add the tracking number</h2>
+            {pkgs.length ? <p class="po-line po-sent">✓ Tracking received: {pkgs.map((p) => `${CARRIERS[p.carrier]?.name ?? p.carrier} ${p.tracking}`).join(', ')}. You can add another box below.</p> : null}
+            <form method="post" action={`/supplier/po/${token}/tracking`} class="form tight">
+              <label>Carrier
+                <select name="carrier" required>
+                  <option value="">Choose carrier</option>
+                  {Object.entries(CARRIERS).map(([k, v]) => <option value={k}>{v.name}</option>)}
+                </select>
+              </label>
+              <label>Tracking number <input name="tracking" required maxlength={60} autocomplete="off" pattern="[A-Za-z0-9 -]{6,60}" title="Letters, numbers, spaces or dashes" /></label>
+              <button class="btn btn-primary btn-lg" type="submit">Send tracking</button>
+            </form>
+          </section>
+
+          <section class="panel">
+            <h2>Problem with this order?</h2>
+            {l.problem ? <p class="po-line po-manual">We got your message: "{l.problem}". We'll reply by email.</p> : null}
+            <form method="post" action={`/supplier/po/${token}/problem`} class="form tight">
+              <label>Out of stock, price changed, or a question <textarea name="note" rows={3} required maxlength={1000} placeholder="e.g. Back in stock Dec 15, or new price $102.50"></textarea></label>
+              <button class="btn" type="submit">Send to {c.env.BRAND}</button>
+            </form>
+          </section>
+        </>
+      ) : null}
+    </div>,
+  );
+});
+
+app.post('/supplier/po/:token/:action', async (c) => {
+  const x = await poLink(c);
+  if (!x) return poGone(c);
+  const { l, o, token } = x;
+  const action = c.req.param('action');
+  const back = (m: string) => c.redirect(`/supplier/po/${token}?msg=${encodeURIComponent(m)}`, 303);
+  if (o.status === 'cancelled') return back('This order was cancelled. Please do not ship it.');
+  const f = await c.req.parseBody();
+  const ownerMail = async (subject: string, html: string, text: string) => {
+    if (!c.env.OWNER_EMAIL) return;
+    const r = await c.env.DB.prepare('INSERT INTO email_outbox (order_id, kind, to_email, subject, html, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id')
+      .bind(o.id, `supplier_note_${Date.now()}`, c.env.OWNER_EMAIL, subject, html, text).first<{ id: number }>();
+    if (r) await sendOutbox(c.env, c.env.DB, r.id);
+  };
+  if (action === 'confirm') {
+    await c.env.DB.prepare("UPDATE po_links SET confirmed_at = COALESCE(confirmed_at, datetime('now')) WHERE token_hash = ?1").bind(l.token_hash).run();
+    await c.env.DB.prepare("INSERT INTO inbound_emails (from_email, subject, order_id, supplier, result, note) VALUES (?1, 'Order confirmed (supplier page)', ?2, ?1, 'confirmed', 'Supplier confirmed the order')").bind(l.supplier, o.id).run();
+    return back('Thank you, order confirmed. Add the tracking number below when it ships.');
+  }
+  if (action === 'tracking') {
+    const carrier = String(f.carrier ?? '');
+    const tracking = String(f.tracking ?? '').trim().toUpperCase().replace(/[\s-]/g, '');
+    if (!CARRIERS[carrier]) return back('Please choose the carrier.');
+    if (!/^[A-Z0-9]{6,40}$/.test(tracking)) return back('That tracking number looks wrong. Use letters and numbers only.');
+    const r = await recordShipment(c.env, o.id, l.supplier, carrier, tracking, 'supplier_link');
+    await c.env.DB.prepare("UPDATE po_links SET confirmed_at = COALESCE(confirmed_at, datetime('now')) WHERE token_hash = ?1").bind(l.token_hash).run();
+    if (r !== 'duplicate') await c.env.DB.prepare("INSERT INTO inbound_emails (from_email, subject, order_id, supplier, carrier, tracking, result, note) VALUES (?1, 'Tracking (supplier page)', ?2, ?1, ?3, ?4, 'shipped', 'Customer emailed tracking')").bind(l.supplier, o.id, carrier, tracking).run();
+    return back(r === 'duplicate' ? 'We already have that tracking number. Thank you.' : 'Thank you! Tracking sent to the customer.');
+  }
+  if (action === 'problem') {
+    const note = String(f.note ?? '').trim().slice(0, 1000);
+    if (note.length < 3) return back('Please write a short message.');
+    await c.env.DB.prepare('UPDATE po_links SET problem = ?1 WHERE token_hash = ?2').bind(note, l.token_hash).run();
+    await c.env.DB.prepare("INSERT INTO inbound_emails (from_email, subject, order_id, supplier, result, note) VALUES (?1, 'Problem (supplier page)', ?2, ?1, 'needs_you', ?3)").bind(l.supplier, o.id, `Supplier says: ${note}`).run();
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    await ownerMail(`${l.supplier} has a problem with order ${orderNo(o.id)}`, `<p><strong>${esc(l.supplier)}</strong> wrote about order <a href="${c.env.SITE_URL}/admin/orders/${o.id}">${orderNo(o.id)}</a>:</p><blockquote>${esc(note)}</blockquote>`, `${l.supplier} wrote about order ${orderNo(o.id)}:\n\n${note}\n\n${c.env.SITE_URL}/admin/orders/${o.id}`);
+    return back(`Thank you, ${c.env.BRAND} has your message and will reply by email.`);
+  }
+  return c.notFound();
 });
 
 // ---------- AI part finder + photo label reader ----------
@@ -1020,7 +1143,7 @@ const SignInForm = (props: { note?: string }) => (
 app.get('/account', async (c) => {
   const cust = c.get('customer');
   if (!cust) {
-    return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : undefined} /></div>);
+    return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : c.req.query('admin') ? 'Admin: sign in with your owner email. You will stay signed in for 30 days.' : undefined} /></div>);
   }
   const { results: orders } = await c.env.DB.prepare(
     "SELECT id, status, total_cents, subtotal_cents, shipping_cents, created_at, tracking, carrier, shipped_at FROM orders WHERE (customer_id = ?1 OR email = ?2) AND status != 'pending' ORDER BY id DESC LIMIT 50",
@@ -1039,6 +1162,7 @@ app.get('/account', async (c) => {
     <div class="wrap section">
       <div class="order-head"><h1>My account</h1>{cust.trade_status === 'approved' ? <span class="status-pill st-delivered">Trade account</span> : null}</div>
       <p class="muted">{cust.email}</p>
+      {isAdmin(c) ? <p><a class="btn btn-primary" href="/admin/">Open admin dashboard</a></p> : null}
       {msg ? <p class="flash ok" role="status">{msg}</p> : null}
       {statusBox[cust.trade_status]}
       <div class="detail-grid">
@@ -1108,7 +1232,8 @@ app.get('/account/verify', async (c) => {
   if (!cust) {
     return page(c, 'Link expired', <div class="wrap section"><div class="page-head center-head"><h1>That sign-in link didn't work</h1><p class="muted">Links work once and expire after 20 minutes. Get a new one below.</p></div><SignInForm /></div>);
   }
-  return c.redirect('/account', 303);
+  // The owner lands straight in the admin dashboard.
+  return c.redirect(adminEmails(c.env).includes(cust.email.toLowerCase()) ? '/admin/' : '/account', 303);
 });
 
 app.post('/account/logout', async (c) => {
@@ -1317,8 +1442,16 @@ app.get('/pages/:slug', (c) => {
 });
 
 // ---------- Admin: orders + customer data (password protected) ----------
+/** Emails that get admin access when signed in (ADMIN_EMAILS, comma-separated; defaults to OWNER_EMAIL). */
+const adminEmails = (env: Env) => (env.ADMIN_EMAILS || env.OWNER_EMAIL || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+const isAdmin = (c: Context<AppEnv>) => {
+  const cust = c.get('customer');
+  return !!cust && adminEmails(c.env).includes(cust.email.toLowerCase());
+};
+
 app.use('/admin/*', async (c, next) => {
-  if (!c.env.ADMIN_PASSWORD) return c.text('Admin disabled (set ADMIN_PASSWORD).', 503);
+  const signedInAdmin = isAdmin(c);
+  if (!signedInAdmin && !c.env.ADMIN_PASSWORD && !adminEmails(c.env).length) return c.text('Admin disabled (set OWNER_EMAIL or ADMIN_PASSWORD).', 503);
   // Browsers resend the admin login automatically, so block admin form posts that come from other websites.
   if (c.req.method === 'POST') {
     const origin = c.req.header('origin') ?? c.req.header('referer') ?? '';
@@ -1328,12 +1461,20 @@ app.use('/admin/*', async (c, next) => {
     } catch {}
     if (!sameSite) return c.text('Blocked: admin changes must come from this site.', 403);
   }
-  return basicAuth({ username: 'admin', password: c.env.ADMIN_PASSWORD })(c, next);
+  // 1) Signed in with the owner's email (30-day session): straight in.
+  if (signedInAdmin) return next();
+  // 2) Backup: the admin password (browser popup), e.g. if email ever stops working.
+  if (c.env.ADMIN_PASSWORD && (c.req.header('authorization') || !adminEmails(c.env).length)) {
+    return basicAuth({ username: 'admin', password: c.env.ADMIN_PASSWORD })(c, next);
+  }
+  // 3) Otherwise send them to the normal sign-in page.
+  if (c.req.method === 'GET') return c.redirect('/account?admin=1', 303);
+  return c.text('Please sign in.', 401);
 });
 
 app.get('/admin/', async (c) => {
   const db = c.env.DB;
-  const [todo, failedEmails, orders, topSearches, missed, requests, provinces, sellers] = await Promise.all([
+  const [todo, failedEmails, orders, topSearches, missed, requests, provinces, sellers, inbound] = await Promise.all([
     db.prepare("SELECT * FROM orders WHERE status IN ('paid','ordered_from_supplier') ORDER BY paid_at ASC LIMIT 100").all<any>(),
     db.prepare("SELECT COUNT(*) n FROM email_outbox WHERE status IN ('failed','not_configured')").all<any>(),
     db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 50').all<any>(),
@@ -1342,6 +1483,7 @@ app.get('/admin/', async (c) => {
     db.prepare('SELECT * FROM part_requests ORDER BY id DESC LIMIT 25').all<any>(),
     db.prepare("SELECT COALESCE(province,'?') province, COUNT(*) n, SUM(total_cents) t FROM orders WHERE status != 'pending' GROUP BY province ORDER BY t DESC").all<any>(),
     db.prepare("SELECT oi.sku, oi.name, SUM(oi.qty) units, SUM(oi.qty*oi.price_cents) rev FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status != 'pending' GROUP BY oi.sku ORDER BY units DESC LIMIT 25").all<any>(),
+    db.prepare("SELECT * FROM inbound_emails WHERE created_at > datetime('now','-14 days') ORDER BY id DESC LIMIT 15").all<any>(),
   ]);
   const T = (props: { head: string[]; rows: any[][] }) => (
     <div class="table-wrap">
@@ -1368,6 +1510,18 @@ app.get('/admin/', async (c) => {
           o.province,
           o.total_cents != null ? money(o.total_cents) : '',
           <a class="btn btn-primary" href={`/admin/orders/${o.id}`}>{o.status === 'paid' ? 'Send to supplier' : 'Add tracking'}</a>,
+        ])}
+      />
+      <h2>Supplier emails (last 14 days)</h2>
+      <p class="muted small">Replies to your purchase orders. Tracking numbers are applied automatically and the customer is emailed. A copy of every email is in your inbox.</p>
+      <T
+        head={['When', 'From', 'Order', 'Result', 'Details']}
+        rows={inbound.results.map((m) => [
+          m.created_at,
+          m.from_email,
+          m.order_id ? <a href={`/admin/orders/${m.order_id}`}>{orderNo(m.order_id)}</a> : '—',
+          <span class={`status-pill ${m.result === 'shipped' ? 'st-shipped' : m.result === 'duplicate' || m.result === 'confirmed' ? 'st-delivered' : 'st-paid'}`}>{m.result === 'shipped' ? 'Tracking sent to customer' : m.result === 'duplicate' ? 'Already had it' : m.result === 'confirmed' ? 'Supplier confirmed' : 'Needs you'}</span>,
+          m.tracking ? `${CARRIERS[m.carrier]?.name ?? m.carrier} ${m.tracking}` : m.note,
         ])}
       />
       {failedEmails.results[0]?.n ? <p class="notice"><strong>{failedEmails.results[0].n} email(s) not sent.</strong> <a href="/admin/emails">Open the outbox</a></p> : null}
@@ -1411,6 +1565,8 @@ app.get('/admin/orders/:id', async (c) => {
     const k = i.supplier || 'UNASSIGNED';
     bySupplier.set(k, [...(bySupplier.get(k) ?? []), i]);
   }
+  const po = await poStatus(c.env.DB, id, [...bySupplier.keys()]);
+  const { results: pkgs } = await c.env.DB.prepare('SELECT * FROM shipments WHERE order_id = ?1 ORDER BY id').bind(id).all<any>();
   const msg = c.req.query('msg');
   const err = c.req.query('err');
   const link = trackingLink(o.carrier, o.tracking);
@@ -1454,7 +1610,7 @@ app.get('/admin/orders/:id', async (c) => {
           {o.status === 'pending' ? <p class="muted">Waiting for payment. Nothing to do yet.</p> : null}
           {o.status === 'paid' ? (
             <form method="post" action={`/admin/orders/${id}/ordered`} class="form tight">
-              <p>1. Copy the supplier order below and place it on the supplier's site or email.<br />2. Then confirm here.</p>
+              <p>1. Place each supplier order below that isn't marked "Emailed" (copy it to their site or email, or use the "Email this order" button).<br />2. Then confirm here.</p>
               <label>Supplier order number <span class="muted">(optional)</span><input name="supplier_ref" maxlength={80} /></label>
               <button class="btn btn-primary" type="submit">I've ordered it from the supplier</button>
             </form>
@@ -1498,9 +1654,32 @@ app.get('/admin/orders/:id', async (c) => {
         return (
           <section class="panel supplier-block">
             <div class="supplier-head">
-              <h3>{supplier}{supplier === 'UNASSIGNED' || supplier === 'SAMPLE' ? <span class="warn-tag">Set a real supplier on these products</span> : null}</h3>
+              <h3>{supplier}{supplier === 'UNASSIGNED' || (supplier === 'SAMPLE' && !po.get(supplier)?.supplier) ? <span class="warn-tag">Set a real supplier on these products</span> : null}</h3>
               <button type="button" class="btn btn-dark" data-copy={`supplier-${idx}`}>Copy order</button>
             </div>
+            {(() => {
+              const st = po.get(supplier);
+              const s = st?.supplier;
+              const e = st?.email;
+              if (e?.status === 'sent') return <p class="po-line po-sent">✓ Emailed to {e.to_email} {e.sent_at ? `at ${e.sent_at}` : ''}. Wait for their reply with tracking.</p>;
+              const canSend = o.status === 'paid' && s?.orders_email;
+              return (
+                <div class={`po-line ${e?.status === 'failed' ? 'po-failed' : 'po-manual'}`}>
+                  <span>
+                    {e?.status === 'failed' ? <>Sending to {e.to_email} failed: {e.error}</>
+                      : !s ? <>Not set up in <a href="/admin/suppliers">Suppliers</a>: place this order yourself.</>
+                      : !s.orders_email ? <>No orders email for {supplier}: place this order yourself, or add one in <a href="/admin/suppliers">Suppliers</a>.</>
+                      : !s.auto_order ? <>Automatic orders are off for {supplier}.</>
+                      : <>Not emailed yet.</>}
+                  </span>
+                  {canSend ? (
+                    <form method="post" action={`/admin/orders/${id}/po/${s!.id}`}>
+                      <button class="btn" type="submit">Email this order to {s!.orders_email} now</button>
+                    </form>
+                  ) : null}
+                </div>
+              );
+            })()}
             <table class="data">
               <thead><tr><th scope="col">Qty</th><th scope="col">Supplier part #</th><th scope="col">Our SKU</th><th scope="col">Description</th></tr></thead>
               <tbody>{list.map((i) => <tr><td>{i.qty}</td><td><strong>{i.supplier_sku || i.mpn || '—'}</strong></td><td>{i.sku}</td><td>{i.name}</td></tr>)}</tbody>
@@ -1510,6 +1689,16 @@ app.get('/admin/orders/:id', async (c) => {
           </section>
         );
       })}
+
+      {pkgs.length ? (
+        <>
+          <h2 class="sub-h">Packages</h2>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th scope="col">Supplier</th><th scope="col">Carrier</th><th scope="col">Tracking</th><th scope="col">From</th><th scope="col">When</th></tr></thead>
+            <tbody>{pkgs.map((s) => { const l = trackingLink(s.carrier, s.tracking); return <tr><td>{s.supplier ?? '—'}</td><td>{CARRIERS[s.carrier]?.name ?? s.carrier}</td><td>{l ? <a href={l} target="_blank" rel="noopener">{s.tracking}</a> : s.tracking}</td><td>{s.source === 'email' ? 'Supplier email (automatic)' : s.source === 'supplier_link' ? 'Supplier tracking page' : 'Entered by you'}</td><td>{s.created_at}</td></tr>; })}</tbody>
+          </table></div>
+        </>
+      ) : null}
 
       <h2 class="sub-h">Emails for this order</h2>
       <div class="table-wrap">
@@ -1530,6 +1719,21 @@ app.get('/admin/orders/:id', async (c) => {
       </div>
     </div>,
   );
+});
+
+// Email one supplier its purchase order now (even if its automatic orders are off).
+app.post('/admin/orders/:id/po/:sid', async (c) => {
+  const id = Number(c.req.param('id'));
+  const sid = Number(c.req.param('sid'));
+  if (!Number.isInteger(id) || !Number.isInteger(sid)) return c.notFound();
+  const results = await sendSupplierOrders(c.env, id, sid);
+  const mine = results.find((r) => r.to && r.status !== 'manual') ?? results.find((r) => r.status === 'failed');
+  const ok = results.some((r) => r.status === 'sent');
+  const text = !results.length ? 'This order is not waiting for a supplier order.'
+    : mine?.status === 'failed' ? `Could not email the supplier: ${mine.reason ?? 'unknown error'}`
+    : ok ? `Order emailed to the supplier.${results.every((r) => r.status === 'sent') ? ' All suppliers have it, so the order is now "Ordered from supplier".' : ''}`
+    : 'Nothing was sent.';
+  return c.redirect(`/admin/orders/${id}?${mine?.status === 'failed' || !ok ? 'err' : 'msg'}=${encodeURIComponent(text)}`, 303);
 });
 
 // One endpoint per step, so a stale page can never move an order backwards.
@@ -1554,6 +1758,7 @@ app.post('/admin/orders/:id/:to', async (c) => {
     if (!/^[A-Z0-9 -]{6,60}$/.test(tracking)) return back('Tracking number looks wrong: use 6-60 letters, numbers, spaces or dashes.', true);
     res = await c.env.DB.prepare("UPDATE orders SET status = 'shipped', carrier = ?1, tracking = ?2, shipped_at = datetime('now') WHERE id = ?3 AND status = 'ordered_from_supplier'")
       .bind(carrier, tracking, id).run();
+    if (res.meta.changes > 0) await c.env.DB.prepare("INSERT OR IGNORE INTO shipments (order_id, carrier, tracking, source) VALUES (?1, ?2, ?3, 'admin')").bind(id, carrier, tracking.replace(/[\s-]/g, '')).run();
   } else if (to === 'delivered') {
     res = await c.env.DB.prepare("UPDATE orders SET status = 'delivered', delivered_at = datetime('now') WHERE id = ?1 AND status = 'shipped'").bind(id).run();
   } else if (to === 'cancelled') {
@@ -1872,6 +2077,7 @@ app.get('/admin/suppliers', async (c) => {
       <label>Phone <input name="phone" maxlength={30} value={props.s?.phone ?? ''} /></label>
       <label>Your account number with them <input name="account_number" maxlength={60} value={props.s?.account_number ?? ''} /></label>
       <label>Their return window (days) <input name="return_window_days" type="number" min="0" max="365" value={String(props.s?.return_window_days ?? 30)} /></label>
+      <label class="check"><input type="checkbox" name="auto_order" value="1" checked={!!props.s?.auto_order} /> <span><strong>Send paid orders to them automatically</strong> (emails their part numbers and the customer's address to the Orders email as soon as the customer pays). Only turn on if they accept emailed orders on your account.</span></label>
       <label class="check"><input type="checkbox" name="auto_rma" value="1" checked={props.s ? !!props.s.auto_rma : true} /> Email them automatically for damaged, defective or wrong parts</label>
       <label>Notes <textarea name="notes" rows={2} maxlength={500}>{props.s?.notes ?? ''}</textarea></label>
       <button class="btn btn-primary" type="submit">{props.s ? 'Save' : 'Add supplier'}</button>
@@ -1902,10 +2108,12 @@ app.post('/admin/suppliers', async (c) => {
   const isEmail = (e: string) => !e || /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(e);
   if (name.length < 2 || !isEmail(email) || !isEmail(oemail)) return c.redirect(`/admin/suppliers?msg=${encodeURIComponent('Check the name and email addresses.')}`, 303);
   const days = Math.max(0, Math.min(365, Math.floor(Number(f.return_window_days) || 30)));
-  const vals = [name, email || null, oemail || null, s('phone', 30) || null, s('account_number', 60) || null, days, f.auto_rma === '1' ? 1 : 0, s('notes', 500) || null];
+  const autoOrder = f.auto_order === '1' ? 1 : 0;
+  if (autoOrder && !oemail) return c.redirect(`/admin/suppliers?msg=${encodeURIComponent('To send orders automatically, add their Orders email.')}`, 303);
+  const vals = [name, email || null, oemail || null, s('phone', 30) || null, s('account_number', 60) || null, days, f.auto_rma === '1' ? 1 : 0, s('notes', 500) || null, autoOrder];
   try {
-    if (f.id) await c.env.DB.prepare('UPDATE suppliers SET name=?1, returns_email=?2, orders_email=?3, phone=?4, account_number=?5, return_window_days=?6, auto_rma=?7, notes=?8 WHERE id = ?9').bind(...vals, Number(f.id)).run();
-    else await c.env.DB.prepare('INSERT INTO suppliers (name, returns_email, orders_email, phone, account_number, return_window_days, auto_rma, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)').bind(...vals).run();
+    if (f.id) await c.env.DB.prepare('UPDATE suppliers SET name=?1, returns_email=?2, orders_email=?3, phone=?4, account_number=?5, return_window_days=?6, auto_rma=?7, notes=?8, auto_order=?9 WHERE id = ?10').bind(...vals, Number(f.id)).run();
+    else await c.env.DB.prepare('INSERT INTO suppliers (name, returns_email, orders_email, phone, account_number, return_window_days, auto_rma, notes, auto_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)').bind(...vals).run();
   } catch {
     return c.redirect(`/admin/suppliers?msg=${encodeURIComponent(`A supplier named "${name}" already exists.`)}`, 303);
   }
@@ -2129,6 +2337,8 @@ app.notFound((c) =>
 
 export default {
   fetch: app.fetch,
+  // Emails to orders@ (routed to this Worker in Cloudflare Email Routing): supplier replies with tracking.
+  email: (message: ForwardableEmailMessage, env: Env) => emailHandler(message, env),
   // Runs on the schedule in wrangler.jsonc (every morning): emails the owner yesterday's summary.
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(sendDailySummary(env).then((r) => console.log('daily summary', JSON.stringify(r))));

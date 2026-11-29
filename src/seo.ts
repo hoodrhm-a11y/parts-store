@@ -126,6 +126,7 @@ export function robotsTxt(env: Env) {
     'Disallow: /search',
     'Disallow: /order/',
     'Disallow: /webhooks/',
+    'Disallow: /supplier/',
     'Disallow: /request',
     '',
     `Sitemap: ${abs(env, '/sitemap.xml')}`,

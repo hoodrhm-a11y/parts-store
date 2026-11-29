@@ -132,11 +132,12 @@ export function buildEmail(kind: string, env: Env, o: OrderRow, items: ItemRow[]
     if (!env.OWNER_EMAIL) return null;
     const admin = `${env.SITE_URL}/admin/orders/${o.id}`;
     const suppliers = [...new Set(items.map((i) => i.supplier || 'UNASSIGNED'))].join(', ');
+    const auto = o.status === 'ordered_from_supplier'; // every supplier was emailed automatically
     return {
       kind, to: env.OWNER_EMAIL,
       subject: `New paid order ${no}: ${o.total_cents != null ? money(o.total_cents) : ''} (${o.province ?? '?'})`,
-      html: shell(brand, `New paid order ${no}`, `<p>Order from <strong>${esc(o.customer_name)}</strong> (${esc(o.email)}), ${esc(o.city)}, ${esc(o.province)}. Supplier(s): <strong>${esc(suppliers)}</strong>.</p>${itemsHtml(items)}${totalsHtml(o)}<p><a href="${esc(admin)}" style="display:inline-block;background:#d7263d;color:#fff;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Open order and send to supplier</a></p>`, support),
-      text: `New paid order ${no}\n${o.customer_name} (${o.email}), ${o.city}, ${o.province}\nSupplier(s): ${suppliers}\n\n${itemsText(items)}\n\nOpen: ${admin}`,
+      html: shell(brand, `New paid order ${no}`, `<p>Order from <strong>${esc(o.customer_name)}</strong> (${esc(o.email)}), ${esc(o.city)}, ${esc(o.province)}. Supplier(s): <strong>${esc(suppliers)}</strong>.</p>${auto ? '<p style="background:#e7f6ee;color:#0e5a2b;padding:12px;border-radius:8px;font-weight:bold">Already emailed to the supplier automatically. Nothing to do until they send tracking.</p>' : ''}${itemsHtml(items)}${totalsHtml(o)}<p><a href="${esc(admin)}" style="display:inline-block;background:#d7263d;color:#fff;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">${auto ? 'Open order' : 'Open order and send to supplier'}</a></p>`, support),
+      text: `New paid order ${no}\n${o.customer_name} (${o.email}), ${o.city}, ${o.province}\nSupplier(s): ${suppliers}\n${auto ? 'Already emailed to the supplier automatically.\n' : ''}\n${itemsText(items)}\n\nOpen: ${admin}`,
     };
   }
   if (!o.email) return null;
@@ -198,7 +199,8 @@ export async function sendOutbox(env: Env, db: D1Database, id: number) {
     const res = await fetch(env.RESEND_API_URL || 'https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: env.EMAIL_FROM, to: [m.to_email], subject: m.subject, html: m.html, text: m.text, reply_to: env.SUPPORT_EMAIL || undefined }),
+      // Supplier POs: replies go to orders@ (the From address), where the store reads tracking numbers.
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: [m.to_email], subject: m.subject, html: m.html, text: m.text, reply_to: String(m.kind).startsWith('supplier_po_') ? undefined : env.SUPPORT_EMAIL || undefined }),
     });
     if (res.ok) {
       await db.prepare("UPDATE email_outbox SET status = 'sent', sent_at = datetime('now'), error = NULL, attempts = attempts + 1 WHERE id = ?1").bind(id).run();
