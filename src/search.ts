@@ -31,6 +31,8 @@ export async function searchProducts(db: D1Database, raw: string, department?: s
 }
 
 export async function logSearch(db: D1Database, query: string, results: number, department?: string, mode?: string) {
+  // Skip robot noise: Google's structured-data checker searches the literal template "{search_term_string}".
+  if (/[{}]/.test(query) || !query.trim()) return;
   await db
     .prepare('INSERT INTO search_log (query, mode, results, department) VALUES (?1, ?2, ?3, ?4)')
     .bind(query.slice(0, 200), mode ?? null, results, department ?? null)
