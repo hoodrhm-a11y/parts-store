@@ -41,11 +41,11 @@ app.use('*', async (c, next) => {
 
 const PRIVATE_PATHS = /^\/(admin|cart|checkout|search|request|order|find\/photo)(\/|$)/;
 
-const page = (c: Context<AppEnv>, title: string, body: any, opts: { q?: string; description?: string; active?: string } & SeoOpts = {}) => {
+const page = (c: Context<AppEnv>, title: string, body: any, opts: { q?: string; description?: string; active?: string; cartCount?: number } & SeoOpts = {}) => {
   // Never index private pages, form results (POST) or filtered views.
   const noindex = opts.noindex || c.req.method !== 'GET' || PRIVATE_PATHS.test(new URL(c.req.url).pathname);
   return c.html(
-    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active} customer={c.get('customer')}
+    <Layout brand={c.env.BRAND} theme={c.env.THEME} title={title} cartCount={opts.cartCount ?? cartCount(readCart(c))} q={opts.q} description={opts.description} active={opts.active} customer={c.get('customer')}
       canonical={noindex ? undefined : opts.canonical} noindex={noindex} ogImage={opts.ogImage} ogType={opts.ogType} schema={noindex ? [] : opts.schema}>
       {body}
     </Layout>,
@@ -761,10 +761,12 @@ app.get('/order/success', (c) => {
     <div class="wrap section narrow">
       <div class="card empty">
         <h1>Thank you, your order is in.</h1>
-        <p>You'll get a confirmation email from our payment processor now, and tracking as soon as your part ships.</p>
+        <p>We're emailing your order confirmation now. You'll get another email with tracking as soon as your parts ship.</p>
+        <p class="muted">Questions? Write to <a href="mailto:support@kpxsupply.ca">support@kpxsupply.ca</a>.</p>
         <a class="btn btn-primary" href="/">Back to the store</a>
       </div>
     </div>,
+    { cartCount: 0 }, // the cart cookie was just emptied; show 0 now, not on the next page
   );
 });
 
