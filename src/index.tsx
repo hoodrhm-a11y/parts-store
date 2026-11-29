@@ -17,7 +17,7 @@ import { COLUMNS, COLUMN_HELP, MAX_ROWS, exportRows, reindexAll, upsertProducts,
 import { parseCsv, toCsv } from './csv';
 import { buildSummary, sendDailySummary, summaryEmail } from './summary';
 import { AUTO_REASONS, MAX_PHOTOS, MAX_PHOTO_BYTES, REASONS, RETURN_STATUS, RETURN_WINDOW_DAYS, contactSuppliers, emailCustomerResolution, loadReturn, notifyNewReturn, photoMime, photoToken, refundOrder, returnNo } from './returns';
-import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, sha256, signOut, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
+import { emailCustomer, isTrade, loadCustomer, normEmail, requestLoginLink, sameSecret, sha256, signOut, startSession, unitPrice, validEmail, verifyLoginLink, type Customer } from './accounts';
 import { CARRIERS, STATUS_LABEL, addressLines, canMove, loadOrder, nextSteps, notify, orderNo, sendOutbox, supplierOrderText, trackingLink, type ItemRow } from './orders';
 
 type AppEnv = { Bindings: Env; Variables: { customer: Customer | null } };
@@ -1143,7 +1143,7 @@ const SignInForm = (props: { note?: string }) => (
 app.get('/account', async (c) => {
   const cust = c.get('customer');
   if (!cust) {
-    return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : c.req.query('admin') ? 'Admin: sign in with your owner email. You will stay signed in for 30 days.' : undefined} /></div>);
+    return page(c, 'Sign in', <div class="wrap section"><div class="page-head center-head"><h1>Your account</h1><p class="muted">Track orders and, for contractors, get trade pricing.</p></div><SignInForm note={c.req.query('sent') ? 'Check your email for the sign-in link (it expires in 20 minutes).' : c.req.query('admin') ? 'Admin: sign in with your owner email. You will stay signed in for 30 days.' : undefined} /><p class="center small muted" style="margin-top:14px">Store owner? <a href="/admin/login">Sign in with password</a></p></div>);
   }
   const { results: orders } = await c.env.DB.prepare(
     "SELECT id, status, total_cents, subtotal_cents, shipping_cents, created_at, tracking, carrier, shipped_at FROM orders WHERE (customer_id = ?1 OR email = ?2) AND status != 'pending' ORDER BY id DESC LIMIT 50",
@@ -1449,7 +1449,44 @@ const isAdmin = (c: Context<AppEnv>) => {
   return !!cust && adminEmails(c.env).includes(cust.email.toLowerCase());
 };
 
+// ---------- Admin login: email + password ----------
+const AdminLogin = (props: { err?: string; email?: string }) => (
+  <div class="wrap section">
+    <div class="page-head center-head"><h1>Admin sign in</h1><p class="muted">For the store owner.</p></div>
+    <form method="post" action="/admin/login" class="panel form tight signin-card" style="max-width:460px;margin:0 auto">
+      {props.err ? <p class="flash bad" role="alert">{props.err}</p> : null}
+      <label>Email <input name="email" type="email" required autocomplete="username" value={props.email ?? ''} /></label>
+      <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
+      <button class="btn btn-primary btn-lg" type="submit">Sign in</button>
+      <p class="small muted">Forgot the password? Change ADMIN_PASSWORD in Cloudflare → parts-store → Settings → Variables and Secrets. Or <a href="/account?admin=1">get an email sign-in link</a>.</p>
+    </form>
+  </div>
+);
+const LOGIN_TRIES_PER_HOUR = 8;
+
+app.get('/admin/login', (c) => (isAdmin(c) ? c.redirect('/admin/', 303) : page(c, 'Admin sign in', <AdminLogin />)));
+
+app.post('/admin/login', async (c) => {
+  const f = await c.req.parseBody();
+  const email = normEmail(f.email);
+  const password = String(f.password ?? '');
+  const ip = c.req.header('cf-connecting-ip') ?? 'local';
+  const ipHash = await sha256(`admin-login:${ip}`);
+  const tries = await c.env.DB.prepare("SELECT COUNT(*) n FROM login_tokens WHERE email = ?1 AND created_at > datetime('now','-1 hour')").bind(`fail:${ipHash}`).first<{ n: number }>();
+  if ((tries?.n ?? 0) >= LOGIN_TRIES_PER_HOUR) return page(c, 'Admin sign in', <AdminLogin err="Too many tries. Wait an hour, or use the email sign-in link." email={email} />);
+  const good = !!c.env.ADMIN_PASSWORD && adminEmails(c.env).includes(email) && (await sameSecret(password, c.env.ADMIN_PASSWORD));
+  if (!good) {
+    // Failed tries are counted per visitor (stored as used, expired tokens so they can never sign anyone in).
+    await c.env.DB.prepare("INSERT INTO login_tokens (token_hash, email, expires_at, used_at) VALUES (?1, ?2, datetime('now'), datetime('now'))").bind(await sha256(crypto.randomUUID()), `fail:${ipHash}`).run();
+    return page(c, 'Admin sign in', <AdminLogin err="Wrong email or password." email={email} />);
+  }
+  await startSession(c, email);
+  return c.redirect('/admin/', 303);
+});
+
 app.use('/admin/*', async (c, next) => {
+  const path = new URL(c.req.url).pathname;
+  if (path === '/admin/login') return next();
   const signedInAdmin = isAdmin(c);
   if (!signedInAdmin && !c.env.ADMIN_PASSWORD && !adminEmails(c.env).length) return c.text('Admin disabled (set OWNER_EMAIL or ADMIN_PASSWORD).', 503);
   // Browsers resend the admin login automatically, so block admin form posts that come from other websites.
@@ -1468,7 +1505,7 @@ app.use('/admin/*', async (c, next) => {
     return basicAuth({ username: 'admin', password: c.env.ADMIN_PASSWORD })(c, next);
   }
   // 3) Otherwise send them to the normal sign-in page.
-  if (c.req.method === 'GET') return c.redirect('/account?admin=1', 303);
+  if (c.req.method === 'GET') return c.redirect('/admin/login', 303);
   return c.text('Please sign in.', 401);
 });
 

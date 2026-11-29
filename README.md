@@ -141,6 +141,7 @@ box on the same order sends "Another package has shipped". Replies without track
 the wrong order are listed on the dashboard as **Needs you** and in the daily summary.
 
 ## Admin sign-in
-Sign in at `/account` with the `OWNER_EMAIL` address (or any address in `ADMIN_EMAILS`, comma-separated): the email
+**Email + password:** `/admin/login` with `OWNER_EMAIL` (or an `ADMIN_EMAILS` address) and `ADMIN_PASSWORD`; 8 wrong tries per hour per visitor, then locked for an hour.
+Or sign in at `/account` with the `OWNER_EMAIL` address (or any address in `ADMIN_EMAILS`, comma-separated): the email
 link takes you straight to `/admin/` and you stay signed in for 30 days. `ADMIN_PASSWORD` still works as a backup
 (browser popup) when sent explicitly.

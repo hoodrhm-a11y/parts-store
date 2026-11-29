@@ -67,8 +67,13 @@ export async function verifyLoginLink(c: Context<any>, token: string): Promise<C
   const used = await (c.env as Env).DB.prepare("UPDATE login_tokens SET used_at = datetime('now') WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > datetime('now') RETURNING email")
     .bind(hash).first<{ email: string }>();
   if (!used) return null;
-  await (c.env as Env).DB.prepare('INSERT INTO customers (email) VALUES (?1) ON CONFLICT(email) DO NOTHING').bind(used.email).run();
-  const cust = await (c.env as Env).DB.prepare("UPDATE customers SET last_login_at = datetime('now') WHERE email = ?1 RETURNING *").bind(used.email).first<Customer>();
+  return startSession(c, used.email);
+}
+
+/** Creates the account on first sign-in (if needed) and starts a 30-day session. */
+export async function startSession(c: Context<any>, email: string): Promise<Customer | null> {
+  await (c.env as Env).DB.prepare('INSERT INTO customers (email) VALUES (?1) ON CONFLICT(email) DO NOTHING').bind(email).run();
+  const cust = await (c.env as Env).DB.prepare("UPDATE customers SET last_login_at = datetime('now') WHERE email = ?1 RETURNING *").bind(email).first<Customer>();
   if (!cust) return null;
   const sid = randomToken();
   await (c.env as Env).DB.prepare('INSERT INTO sessions (session_hash, customer_id, expires_at) VALUES (?1, ?2, ?3)')
@@ -91,4 +96,12 @@ export async function emailCustomer(env: Env, cust: Customer, kind: string, subj
   const row = await env.DB.prepare('INSERT INTO email_outbox (order_id, customer_id, kind, to_email, subject, html, text) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6) RETURNING id')
     .bind(cust.id, kind, cust.email, subject, html, text).first<{ id: number }>();
   if (row) await sendOutbox(env, env.DB, row.id);
+}
+
+/** Constant-time string comparison (password checks). */
+export async function sameSecret(a: string, b: string) {
+  const [x, y] = await Promise.all([sha256(`k:${a}`), sha256(`k:${b}`)]);
+  let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return d === 0;
 }
